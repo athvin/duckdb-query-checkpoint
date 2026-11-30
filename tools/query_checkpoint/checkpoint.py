@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import shutil
 import tempfile
 import sqlite3
 import subprocess
@@ -159,6 +161,63 @@ def request(job, pause, timeout):
             time.sleep(0.02)
 
 
+def run_lake(job, args, worker):
+    """One controller attempt. Publish one result file on the job volume."""
+    import fcntl
+
+    child = None
+    terminating = False
+
+    def terminate(signum, frame):
+        nonlocal terminating
+        terminating = True
+        if child is not None:
+            child.send_signal(signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, terminate)
+    catalog = args.catalog.resolve()
+    with (job.parent / f".{job.name}.runner.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not job.exists():
+            create_lake(job, catalog, args.schema, args.table, worker, args.every, args.snapshot)
+        sync_dir(job.parent)
+        with closing(connect(job)) as db:
+            source = db.execute(
+                "SELECT catalog,schema_name,table_name,version,cadence FROM lake_source CROSS JOIN job"
+            ).fetchone()
+            if source != (str(catalog), args.schema, args.table, args.snapshot, args.every):
+                raise ValueError("existing job belongs to a different DuckLake submission")
+            result = job / "result.tsv"
+            if result.exists():
+                if status(db)["status"] != "complete":
+                    raise ValueError("published result has incomplete checkpoint state")
+                sync_dir(job)
+                return 0
+            if terminating:
+                return 75
+            pending = job / ".result.pending"
+            with pending.open("wb") as output:
+                # Keep attempts serialized even if only the supervising process dies.
+                with subprocess.Popen(
+                    [str(worker), str(job)], stdout=subprocess.PIPE, pass_fds=(lock.fileno(),)
+                ) as child:
+                    with child.stdout:
+                        if terminating:
+                            child.send_signal(signal.SIGTERM)
+                        shutil.copyfileobj(child.stdout, output, 1024 * 1024)
+                    code = child.wait()
+                child = None
+                if code:
+                    return code if code > 0 else 128 - code
+                if status(db)["status"] != "complete":
+                    return 75
+                output.flush()
+                os.fsync(output.fileno())
+            pending.replace(result)
+            sync_dir(job)
+            return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, default=WORKER)
@@ -169,15 +228,17 @@ def main():
     start.add_argument(
         "--every", type=int, default=8, help="periodic interval in row groups, 0 for events only"
     )
-    lake = commands.add_parser(
-        "start-ducklake", help="pin a local DuckLake table and run the resumable aggregation"
-    )
-    lake.add_argument("job", type=Path)
-    lake.add_argument("catalog", type=Path)
-    lake.add_argument("table")
-    lake.add_argument("--schema", default="main")
-    lake.add_argument("--snapshot", type=int)
-    lake.add_argument("--every", type=int, default=8)
+    for name, description in (
+        ("start-ducklake", "pin a local DuckLake table and run the resumable aggregation"),
+        ("run-ducklake", "start or resume a controller-managed job and publish job/result.tsv"),
+    ):
+        lake = commands.add_parser(name, help=description)
+        lake.add_argument("job", type=Path)
+        lake.add_argument("catalog", type=Path)
+        lake.add_argument("table")
+        lake.add_argument("--schema", default="main")
+        lake.add_argument("--snapshot", type=int, required=name == "run-ducklake")
+        lake.add_argument("--every", type=int, default=8)
     for name in ("resume", "checkpoint", "status"):
         sub = commands.add_parser(name)
         sub.add_argument("job", type=Path)
@@ -187,6 +248,8 @@ def main():
     args = parser.parse_args()
     job = args.job.resolve()
     worker = args.worker.resolve()
+    if args.action == "run-ducklake":
+        sys.exit(run_lake(job, args, worker))
     if args.action == "start":
         create(job, args.input, worker, args.every)
     if args.action == "start-ducklake":

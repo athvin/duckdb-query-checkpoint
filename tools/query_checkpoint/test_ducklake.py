@@ -139,6 +139,98 @@ class DuckLakeRecovery(unittest.TestCase):
         self.assertEqual(numbers(self.resume(), "decoded"), [])
         self.assertEqual(self.rows, [])
 
+    def managed_command(self):
+        return [
+            sys.executable,
+            str(CTL),
+            "--worker",
+            str(WORKER),
+            "run-ducklake",
+            str(self.job),
+            str(self.catalog),
+            "facts",
+            "--snapshot",
+            str(self.snapshot),
+            "--every",
+            "2",
+        ]
+
+    def managed(self, *extra, ok=True):
+        result = subprocess.run(
+            [*self.managed_command(), *extra],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result
+
+    def test_controller_reuses_existing_pin_and_publishes_once(self):
+        self.fixture()
+        self.pin()
+        self.catalog.rename(self.root / "offline")
+        self.managed()
+        result = self.job / "result.tsv"
+        header, *rows = result.read_text().splitlines()
+        self.assertEqual((header, sorted(rows)), (self.header, self.rows))
+        first = result.stat()
+        self.managed()
+        self.assertEqual((first.st_ino, first.st_mtime_ns), (result.stat().st_ino, result.stat().st_mtime_ns))
+        for change in (("--snapshot", str(self.snapshot + 1)), ("--schema", "other"), ("--every", "8")):
+            with self.subTest(change=change):
+                self.assertIn("different DuckLake submission", self.managed(*change, ok=False).stderr)
+
+    def test_controller_publication_can_be_retried_after_an_output_error(self):
+        self.fixture()
+        self.pin()
+        self.resume()
+        pending = self.job / ".result.pending"
+        pending.mkdir()
+        self.managed(ok=False)
+        self.assertFalse((self.job / "result.tsv").exists())
+        pending.rmdir()
+        self.managed()
+        self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), self.rows)
+
+    def test_controller_racing_with_active_attempt_preserves_owner(self):
+        self.fixture()
+        self.pin()
+        trace = self.root / "owner.log"
+        with trace.open("w") as log, subprocess.Popen(
+            self.managed_command(),
+            stderr=log,
+            start_new_session=True,
+            env={**os.environ, "DUCKDB_CP_STOP": "mid_group:3"},
+        ) as owner:
+            try:
+                end = time.monotonic() + 20
+                while "STOP mid_group 3" not in trace.read_text():
+                    self.assertIsNone(owner.poll(), trace.read_text())
+                    self.assertLess(time.monotonic(), end, trace.read_text())
+                    time.sleep(0.01)
+                saved = self.status()
+                self.managed(ok=False)
+                owner.kill()
+                owner.wait(10)
+                # The still-live native worker inherits the runner lock.
+                self.managed(ok=False)
+                self.assertEqual(self.status(), saved)
+                self.assertFalse((self.job / "result.tsv").exists())
+            finally:
+                try:
+                    os.killpg(owner.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                owner.wait(10)
+        end = time.monotonic() + 10
+        while True:
+            proc = subprocess.run(self.managed_command(), capture_output=True, timeout=20)
+            if proc.returncode == 0:
+                break
+            self.assertIn(b"temporarily unavailable", proc.stderr.lower())
+            self.assertLess(time.monotonic(), end)
+        self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), self.rows)
+
     def test_multi_file_nullable_extreme_aggregates(self):
         self.fixture()
         self.pin()

@@ -155,3 +155,58 @@ The smoke test creates an isolated two-node kind cluster with a temporary kubeco
 In a verified Linux ARM64 run with 49,169 input rows, the original pod stopped after its first chunk of group 6. The replacement decoded groups 4 through 12 in order. All 68 output rows and their three SQL types matched the stock result. The process-level suite also passed on macOS and Linux ARM64. Seven upstream aggregation and Parquet regression cases passed 250 assertions on the fork.
 
 For a Karpenter deployment the replacement needs the same worker image and surviving storage with these semantics. A termination notice can trigger `checkpoint --pause`, or Kubernetes can signal the worker directly. Recovery after an abrupt node loss uses the same committed state. AWS CSI recovery, storage fencing after a network partition and Karpenter interruption handling still need live-environment validation.
+
+### Kubernetes Job retries
+
+For an unattended job, set the container arguments to the following command and keep the job directory on the PVC. Resolve the DuckLake snapshot ID when submitting the Job. This lets a new pod retry the same input even if the first pod dies partway through copying the catalog.
+
+```sh
+run-ducklake /checkpoint/batch-42 /checkpoint/warehouse.duckdb facts --snapshot 42 --every 4
+```
+
+The image entry point handles these arguments. Every attempt uses the same pod template. The worker saves partial aggregates on SIGTERM. The runner exits with code 75 on a pause and exits successfully after publishing `/checkpoint/batch-42/result.tsv`. Configure the Kubernetes Job with `restartPolicy: Never` and a retry budget that covers planned disruptions. The result includes the SQL types in its first line. A completed retry reuses the single published file. Consumers that send its contents to another service need their own durable acknowledgement or deduplication.
+
+The runner holds a filesystem lock across initial pinning, execution and publication. The worker inherits that lock and also takes its usual store lock. The runner writes the result to a temporary file, checks the worker exit and durable state, syncs the file, renames it and syncs the directory. The volume must support these POSIX operations. Provision space for the SQLite database, its rollback journal, the result file and the metadata catalog copy. A process killed during initial pinning may leave a hidden staging directory alongside the job.
+
+### Interruption tests
+
+Run the controller suite with the built image and a host Python containing stock DuckDB 2.0.1. It creates a disposable kind cluster, runs each original and replacement as attempts of the same Kubernetes Job, and compares all types and rows against a stock DuckDB query. The cases interrupt catalog pinning, a row group, a graceful pause, the final SQLite commit and result publication. A separate case exercises the Kubernetes eviction API. The last case kills the disposable kind worker node and removes its Kubernetes Node object to model the cloud controller. All kind nodes mount the same host directory.
+
+```sh
+python3 tools/query_checkpoint/test_controller.py --image duckdb-query-checkpoint:proof
+```
+
+All seven cases completed on Linux ARM64 with the same Job template on every attempt. All 102 output groups and their SQL types matched stock DuckDB at snapshot 2, even though a later snapshot already existed. The graceful and eviction cases resumed at group 7. After the kind worker node was killed during group 6, the replacement on the other node resumed at group 4. Its first resumed group was observed 53.45 seconds after Docker recorded the old node's exit. The nodes shared a host directory. [Controller measurements](measurements/kind-controller-linux-arm64.jsonl)
+
+The Linux pressure suite launches three containers together, each limited to one CPU and 1 GiB without swap. By default it verifies 262,144-row groups in the generated DuckLake files. It interrupts workers mid-group and at a checkpoint transaction whose pause decision has already been made. The disk-full cases use privileged local test containers to mount private ext4 loopback images. They reserve space until 64 KiB remains and release the reservation before recovery. After each fault it resumes the job and checks every key, count, sum and result type. Set `--device` to the Docker daemon's device backing its local volumes.
+
+```sh
+python3 tools/query_checkpoint/test_drain_pressure.py --image duckdb-query-checkpoint:proof --device /dev/vda
+python3 tools/query_checkpoint/test_drain_pressure.py --image duckdb-query-checkpoint:proof --device /dev/vda \
+    --scenarios slow-group --keys 3145728 4194304 --write-mib 2 --deadline 120
+```
+
+For a staging EKS run, publish the image for the pool architecture, select a dedicated disposable Karpenter pool and use the warehouse storage class. The harness creates a temporary namespace and RWO PVC, seeds a synthetic DuckLake warehouse and reports the exact node and EC2 provider ID when the first job reaches its checkpoint. Apply the disruption to that target through the staging environment's authorized fault tooling while the harness observes recovery. The PVC and namespace are deleted during cleanup. A storage class with a Retain policy keeps the underlying volume.
+
+```sh
+python3 tools/query_checkpoint/test_controller.py --context "$STAGING_CONTEXT" \
+    --node-pool "$TEST_NODE_POOL" --storage-class "$WAREHOUSE_STORAGE_CLASS" \
+    --image "$CHECKPOINT_IMAGE_DIGEST" --cases consolidation spot abrupt --timeout 1200
+```
+
+For consolidation, allow Karpenter to consolidate the reported node and retain the Karpenter event with its reason. For Spot, use an AWS FIS Spot interruption targeted to the reported instance and retain the interruption notice timestamp and experiment ID. For abrupt loss, remove power to the disposable instance through an approved fault that cuts off the worker before SIGTERM. EC2 supports terminating a test instance with the OS shutdown skipped. The test requires an automatic replacement on a different node, the expected saved cursor, and the original snapshot's exact result. Join the harness's Unix timestamps with the AWS notice, actual node loss and EBS CSI detach/attach events to measure notice-to-durable-save and node-loss-to-first-resumed-group independently. The reported time until verification includes test overhead. [Karpenter disruption](https://karpenter.sh/docs/concepts/disruption/), [AWS FIS Spot interruption procedure](https://docs.aws.amazon.com/fis/latest/userguide/fis-tutorial-spot-interruptions.html) and [EC2 termination methods](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-terminate-methods.html).
+
+
+### Measured interruption envelope
+
+Twenty-three Linux ARM64 worker attempts ran with 1 vCPU, 1 GiB and no swap per worker. The fixture had 3,145,728 or 4,194,304 distinct keys, two rows per key, 262,144 rows per row group and a full periodic checkpoint before the interruption. Time begins when the experiment signals the worker. It excludes notification delivery, Kubernetes scheduling and storage attachment. The device caps apply to each worker and include SQLite journal traffic. [Individual pressure results](measurements/drain-pressure-linux-arm64.jsonl)
+
+| Storage condition | Simultaneous jobs | Attempts | Signal to durable pause | Recovery result |
+|---|---:|---:|---|---|
+| Local volume with no configured throttle | 3 | 6 | 1.43–4.34 s | All six returned the exact result |
+| 8 MiB/s per worker, mid-group or late in a save | 3 | 6 | 39.04–53.62 s | All six returned the exact result |
+| 8 MiB/s per worker, early in an in-progress save | 3 | 3 | 63.36–84.35 s | All three returned the exact result |
+| Local volume capped at 2 MiB/s per worker | 2 | 2 | Both exceeded the 120 s deadline | SIGKILL at the deadline, recovery from cursors 12 and 16 |
+| Private ext4 volume with 64 KiB free | 3 | 6 | All six pause saves hit ENOSPC | After space was freed, all six returned the exact result |
+
+In the early-write case, each worker received SIGTERM with 1.70 MiB in its new rollback journal. It finished that periodic save, processed the next group and made a second durable save for the pause. At 4,194,304 keys this took 84.35 seconds from signal to durable pause. With the 2 MiB/s cap, process exit was observed about 131 seconds after SIGTERM. The harness sent SIGKILL at its 120-second cutoff. A full-save deadline and a correct recovery are separate properties. Keep periodic checkpoints on storage that survives node loss and budget for replay from the last successful one. These samples describe the tested query and devices. EKS, EBS CSI and Karpenter timing require a staging measurement.
