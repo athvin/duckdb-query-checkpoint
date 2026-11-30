@@ -19,9 +19,9 @@ def command(*args, stdin=None, timeout=180):
     return p.stdout
 
 
-def verify(image, node_image):
+def verify(image, node_image, shared_parent):
     cluster = "qcp-" + uuid.uuid4().hex[:10]
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(dir=shared_parent) as tmp:
         work = Path(tmp).resolve()
         volume = work / "shared"
         volume.mkdir()
@@ -199,5 +199,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="duckdb-query-checkpoint:proof")
     parser.add_argument("--node-image", help="use a locally available kind node image or digest")
+    parser.add_argument(
+        "--shared-parent",
+        type=Path,
+        default=Path("/tmp"),
+        help="directory available to the Docker host at the same absolute path",
+    )
     opts = parser.parse_args()
-    verify(opts.image, opts.node_image)
+    verify(opts.image, opts.node_image, opts.shared_parent)
