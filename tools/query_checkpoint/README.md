@@ -12,7 +12,7 @@ A pre-optimizer callback recognizes the bound scan, grouping key, aggregates and
 
 ## Build and run
 
-Use a C++ toolchain, CMake, Ninja, SQLite development headers and Python 3.11 or newer on Linux or macOS. Run the commands from the repository root. The native worker links DuckDB and Parquet from this checkout.
+Use a C++ toolchain, CMake, Ninja, SQLite development headers and Python 3.11 or newer on Linux or macOS. Run the commands from the repository root. The native worker links DuckDB and Parquet from this checkout. If the system Python is older, substitute `uv run --no-project --python 3.12 python` for `python3` in the examples.
 
 ```sh
 cmake -S . -B build/resume -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -53,8 +53,8 @@ The current operator keeps all keys in memory and rewrites the entire accumulate
 The tests use a stock DuckDB Python release as an independent result oracle. Compare the complete row set, number of rows and all SQL types. A trace from inside the reader loop records the actual row group after its first chunk was decoded.
 
 ```sh
-uv run --no-project --with duckdb==2.0.1 python tools/query_checkpoint/test_recovery.py
-uv run --no-project --with duckdb==2.0.1 python tools/query_checkpoint/benchmark.py --repeats 3
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/test_recovery.py
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/benchmark.py --repeats 3
 ```
 
 The suite exercises a live kill, deterministic mid-group kills, interrupted SQLite transactions, lost acknowledgements, final publication, multiple replacements, concurrent workers, graceful pause, input and build mismatches, state corruption and SQL edge cases. Each attempt gets a new working directory. `DUCKDB_CP_TRACE=1` enables diagnostics on stderr. The test-only `DUCKDB_CP_STOP=mid_group:6` stops the process immediately after consuming its first decoded chunk of group 6. Other injection points are `write:N`, `committed:N`, `final_write:N` and `final_commit:N`, where N is the next row group.
@@ -79,9 +79,11 @@ At cadence 8, kills during groups 16, 32 and 48 each repeated one partially deco
 
 ```sh
 docker build -t duckdb-query-checkpoint:proof -f tools/query_checkpoint/Dockerfile .
-uv run --no-project --with duckdb==2.0.1 python tools/query_checkpoint/kind_smoke.py
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/kind_smoke.py
 ```
 
 The smoke test creates an isolated two-node kind cluster with a temporary kubeconfig, runs the query on one node, force-deletes its pod while group 6 is in flight, and starts the replacement on the other node. It compares every result row and type with stock DuckDB and requires the replacement trace to start at group 4. The local persistent volume exposes the same host directory on both nodes. The script removes its cluster afterward. Pass `--node-image` to use a cached kind node image. If Docker runs in a VM, `--shared-parent` selects a directory mounted at the same absolute path on the host and in the VM.
+
+In a verified Linux ARM64 run with 49,169 input rows, the original pod stopped after its first chunk of group 6. The replacement decoded groups 4 through 12 in order. All 68 output rows and their three SQL types matched the stock result. The process-level suite also passed on macOS and Linux ARM64. Seven upstream aggregation and Parquet regression cases passed 250 assertions on the fork.
 
 For a Karpenter deployment the replacement needs the same worker image and surviving storage with these semantics. A termination notice can trigger `checkpoint --pause`, or Kubernetes can signal the worker directly. Recovery after an abrupt node loss uses the same committed state. AWS CSI recovery, storage fencing after a network partition and Karpenter interruption handling still need live-environment validation.
