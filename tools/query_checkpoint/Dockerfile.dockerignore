@@ -3,6 +3,6 @@ build
 **/__pycache__
 .github/workflows
 tools/query_checkpoint/README.md
-tools/query_checkpoint/test_recovery.py
-tools/query_checkpoint/benchmark.py
+tools/query_checkpoint/test_*.py
+tools/query_checkpoint/benchmark*.py
 tools/query_checkpoint/kind_smoke.py

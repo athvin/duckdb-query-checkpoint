@@ -140,6 +140,33 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 		                       std::to_string(mtime) + "\n" + query)) {
 			throw std::runtime_error("input, query or worker build differs from job manifest");
 		}
+		Statement kind(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lake_source'");
+		if (kind.Row()) {
+			Statement lake(
+			    db, "SELECT catalog,schema_name,table_name,version,table_uuid,revision,metadata_hash FROM lake_source");
+			if (!lake.Row()) {
+				throw std::runtime_error("missing DuckLake source");
+			}
+			lake_catalog = lake.Text(0);
+			lake_schema = lake.Text(1);
+			lake_table = lake.Text(2);
+			lake_version = lake.Number(3);
+			lake_uuid = lake.Text(4);
+			lake_revision = lake.Text(5);
+			auto metadata_hash = lake.Text(6);
+			if (BinaryHash(dir + "/snapshot.ducklake") != metadata_hash) {
+				throw std::runtime_error("DuckLake metadata copy checksum mismatch");
+			}
+			string spec;
+			for (const auto &field : {lake_catalog, lake_schema, lake_table, std::to_string(lake_version), lake_uuid,
+			                          lake_revision, metadata_hash}) {
+				spec += std::to_string(field.size()) + ":" + field;
+			}
+			if (lake_catalog.empty() || size != spec.size() || mtime || Digest(spec) != input_hash || lake.Row()) {
+				throw std::runtime_error("invalid DuckLake source identity");
+			}
+			return;
+		}
 		path = dir + "/" + input_hash + ".parquet";
 		struct stat st;
 		if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0222) || idx_t(st.st_size) != size) {
@@ -195,6 +222,18 @@ static string Seal(const string &identity, idx_t generation, idx_t next, bool co
 		hash.AddBytes(static_cast<const_data_ptr_t>(bytes), len);
 	}
 	return Hex(hash);
+}
+
+void Store::BindLayout(const string &layout) {
+	auto seal = Digest(identity + "/layout/" + layout);
+	Statement init(
+	    db, "UPDATE lake_source SET layout=? WHERE layout IS NULL AND (SELECT generation FROM progress WHERE id=1)=0");
+	init.Check(sqlite3_bind_text(init.stmt, 1, seal.c_str(), -1, SQLITE_TRANSIENT));
+	init.Row();
+	Statement existing(db, "SELECT layout FROM lake_source");
+	if (!existing.Row() || existing.Text(0) != seal) {
+		throw std::runtime_error("pinned DuckLake file layout changed");
+	}
 }
 
 void Store::Restore(Groups &groups, idx_t total) {

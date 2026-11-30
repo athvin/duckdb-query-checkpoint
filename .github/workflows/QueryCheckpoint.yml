@@ -31,3 +31,6 @@ jobs:
             "-DSTATICALLY_LINK_EXTENSIONS=core_functions parquet"
           cmake --build build/resume --target query_checkpoint -j2
       - run: python tools/query_checkpoint/test_recovery.py
+      - run: |
+          build/resume/query_checkpoint --install-ducklake
+          python tools/query_checkpoint/test_ducklake.py

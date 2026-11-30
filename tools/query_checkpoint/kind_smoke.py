@@ -19,7 +19,7 @@ def command(*args, stdin=None, timeout=180):
     return p.stdout
 
 
-def verify(image, node_image, shared_parent):
+def verify(image, node_image, shared_parent, ducklake=False):
     cluster = "qcp-" + uuid.uuid4().hex[:10]
     with tempfile.TemporaryDirectory(dir=shared_parent) as tmp:
         work = Path(tmp).resolve()
@@ -34,13 +34,47 @@ def verify(image, node_image, shared_parent):
                            TO ? (FORMAT parquet, ROW_GROUP_SIZE 4096)""",
                 [file],
             )
-            total = con.execute("SELECT num_row_groups FROM parquet_file_metadata(?)", [file]).fetchone()[0]
-            golden = con.execute("SELECT k,count(*),sum(v) FROM read_parquet(?) GROUP BY k", [file])
+            if ducklake:
+                catalog = volume / "lake.duckdb"
+                attach = "ATTACH 'ducklake:" + str(catalog).replace("'", "''") + "' AS lake"
+                con.execute(attach)
+                con.execute("CREATE TABLE lake.facts(k BIGINT, v BIGINT)")
+                con.execute("CALL lake.set_option('parquet_row_group_size','4096',table_name=>'facts')")
+                con.execute("CALL lake.set_option('data_inlining_row_limit',0,table_name=>'facts')")
+                for _ in range(2):
+                    con.execute("INSERT INTO lake.facts SELECT * FROM read_parquet(?)", [file])
+                con.execute("DELETE FROM lake.facts WHERE k=17")
+                files = con.execute(
+                    "SELECT data_file FROM ducklake_list_files('lake','facts') ORDER BY data_file"
+                ).fetchall()
+                units = [
+                    (i << 32) + n
+                    for i, (path,) in enumerate(files)
+                    for n in range(
+                        con.execute("SELECT num_row_groups FROM parquet_file_metadata(?)", [path]).fetchone()[
+                            0
+                        ]
+                    )
+                ]
+                golden = con.execute("SELECT k,count(*),sum(v) FROM lake.facts GROUP BY k")
+            else:
+                total = con.execute("SELECT num_row_groups FROM parquet_file_metadata(?)", [file]).fetchone()[
+                    0
+                ]
+                units = list(range(total))
+                golden = con.execute("SELECT k,count(*),sum(v) FROM read_parquet(?) GROUP BY k", [file])
             header = "\t".join(str(col[1]) for col in golden.description)
             rows = sorted(
                 "\t".join("NULL" if x is None else str(x) for x in row) for row in golden.fetchall()
             )
 
+        pod_volume = str(volume) if ducklake else "/volume"
+        job = pod_volume + "/job"
+        start = (
+            ["start-ducklake", job, str(catalog), "facts"]
+            if ducklake
+            else ["start", job, "/volume/source.parquet"]
+        )
         mount = {"hostPath": str(volume), "containerPath": "/checkpoint-shared"}
         config = {
             "kind": "Cluster",
@@ -64,8 +98,10 @@ def verify(image, node_image, shared_parent):
                 "imagePullPolicy": "Never",
                 "args": action,
                 "env": env,
-                "volumeMounts": [{"name": "state", "mountPath": "/volume"}],
+                "volumeMounts": [{"name": "state", "mountPath": pod_volume}],
             }
+            if ducklake:
+                container["resources"] = {"limits": {"cpu": "1", "memory": "1Gi"}}
             spec = {
                 "nodeName": node,
                 # The sandbox init owns PID 1. The worker must be stoppable by its test-only SIGSTOP.
@@ -140,7 +176,7 @@ def verify(image, node_image, shared_parent):
             submit(
                 "original",
                 first_node,
-                ["start", "/volume/job", "/volume/source.parquet", "--every", "4"],
+                [*start, "--every", "4"],
                 "mid_group:6",
             )
             kubectl("wait", "--for=condition=Ready", "pod/original", "--timeout=120s")
@@ -161,7 +197,11 @@ def verify(image, node_image, shared_parent):
                 if time.monotonic() > deadline:
                     raise RuntimeError("original container still running")
                 time.sleep(0.2)
-            submit("replacement", second_node, ["resume", "/volume/job"])
+            if ducklake:
+                with closing(duckdb.connect()) as con:
+                    con.execute(attach)
+                    con.execute("INSERT INTO lake.facts VALUES (999,42)")
+            submit("replacement", second_node, ["resume", job])
             deadline = time.monotonic() + 120
             while True:
                 phase = kubectl("get", "pod/replacement", "-o", "jsonpath={.status.phase}")
@@ -173,7 +213,7 @@ def verify(image, node_image, shared_parent):
                     )
                 time.sleep(0.25)
             log = kubectl("logs", "replacement")
-            if decoded(log) != list(range(4, total)) or "restored 4" not in log.splitlines():
+            if decoded(log) != units[4:] or "restored 4" not in log.splitlines():
                 raise AssertionError(log)
             result = log.splitlines()[log.splitlines().index(header) + 1 :]
             if sorted(result) != rows:
@@ -181,6 +221,7 @@ def verify(image, node_image, shared_parent):
             print(
                 json.dumps(
                     {
+                        "source": "ducklake" if ducklake else "parquet",
                         "original_node": first_node,
                         "replacement_node": second_node,
                         "killed_during_group": 6,
@@ -205,5 +246,10 @@ if __name__ == "__main__":
         default=Path("/tmp"),
         help="directory available to the Docker host at the same absolute path",
     )
+    parser.add_argument(
+        "--ducklake",
+        action="store_true",
+        help="test a pinned DuckLake table with concurrent snapshot history",
+    )
     opts = parser.parse_args()
-    verify(opts.image, opts.node_image, opts.shared_parent)
+    verify(opts.image, opts.node_image, opts.shared_parent, opts.ducklake)

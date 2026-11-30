@@ -31,10 +31,13 @@ public:
 	Store(const Store &) = delete;
 	Store &operator=(const Store &) = delete;
 
+	void BindLayout(const string &layout);
 	void Restore(Groups &groups, idx_t total);
 	bool Requested();
 	void Publish(const Groups &groups, idx_t next_group, bool final);
 	string directory, path, query, identity;
+	string lake_catalog, lake_schema, lake_table, lake_uuid, lake_revision;
+	idx_t lake_version = 0;
 	idx_t next = 0, generation = 0, cadence = 0;
 	bool complete = false, paused = false;
 

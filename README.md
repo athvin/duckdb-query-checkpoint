@@ -15,7 +15,7 @@
 
 ## Resumable query fork
 
-This fork adds an opt-in native operator that resumes a running Parquet aggregation after worker or pod loss. [Build, run and test query checkpointing](tools/query_checkpoint/README.md).
+This fork of DuckDB v2.0.1 adds an opt-in operator that resumes a `GROUP BY` with `COUNT(*)` and `SUM(v)` over Parquet or a pinned DuckLake table after worker or pod loss. In a two-node Kubernetes test, the replacement pod skipped already-checkpointed row groups and returned the same result as stock DuckDB. [Build, run and test query checkpointing](tools/query_checkpoint/README.md).
 
 ## DuckDB
 

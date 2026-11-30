@@ -12,9 +12,11 @@ RUN --mount=type=bind,target=/src --mount=type=tmpfs,target=/objects \
     cp /objects/query_checkpoint /usr/local/bin/query_checkpoint
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 libsqlite3-0 libstdc++6 \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 libsqlite3-0 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/query_checkpoint /usr/local/bin/query_checkpoint
 COPY tools/query_checkpoint/checkpoint.py /opt/query_checkpoint/checkpoint.py
 ENV CHECKPOINT_WORKER=/usr/local/bin/query_checkpoint
+ENV CHECKPOINT_EXTENSION_DIRECTORY=/opt/query_checkpoint/extensions
+RUN query_checkpoint --install-ducklake && chmod -R a+rX /opt/query_checkpoint/extensions
 ENTRYPOINT ["python3", "/opt/query_checkpoint/checkpoint.py"]

@@ -1,8 +1,10 @@
 # Resuming a running DuckDB query
 
-This fork of DuckDB v2.0.1 can restart a Parquet aggregation in a fresh process after `SIGKILL`. It checkpoints while the aggregation is consuming input. Each snapshot contains the partial groups and the next row group to decode. The worker can also checkpoint on request and pause for a planned eviction.
+This fork of DuckDB v2.0.1 can restart a Parquet or DuckLake aggregation in a fresh process after `SIGKILL`. It checkpoints while the aggregation is consuming input. Each snapshot contains the partial groups and the next row group to decode. The worker can also checkpoint on request and pause for a planned eviction.
 
-The supported SQL takes one immutable local Parquet file, two nullable physical `BIGINT` columns and one thread.
+DuckDB’s SQL `CHECKPOINT` folds committed changes from the WAL into the database file. This fork also saves the in-flight query’s partial aggregates and input cursor to the job volume. A replacement worker can open that job and continue the aggregation.
+
+The single-file input takes two nullable physical `BIGINT` columns and one thread.
 
 ```sql
 SELECT k, count(*), sum(v) FROM read_parquet(?) GROUP BY k
@@ -38,6 +40,23 @@ python3 tools/query_checkpoint/checkpoint.py resume /tmp/example-job
 
 `checkpoint` returns the generation acknowledging the request. A timed-out request stays queued. `--pause` saves at the next row-group boundary and exits before claiming further input. The default periodic interval is eight row groups. An interval of zero saves on requests, graceful termination and completion. A worker receiving `SIGTERM` requests a pause. A worker receiving `SIGKILL` can only recover work it already made durable. If a request races with completion, the final generation satisfies it. Re-running a completed job returns the saved SQL result and reads only Parquet metadata.
 
+## Run on DuckLake
+
+The same worker can run `SELECT k, count(*), sum(v) FROM lake.schema_name.table_name GROUP BY k` directly against a DuckLake table. The integration has been tested with a local DuckDB-backed DuckLake 1.1 metadata catalog and DuckLake extension revision `08089b16dc` on DuckDB 2.0.1. The grouping key `k` and the measure `v` must both have SQL type `BIGINT`. The Docker image includes the signed DuckLake extension. For a native build, install the matching extension once.
+
+```sh
+build/resume/query_checkpoint --install-ducklake
+python3 tools/query_checkpoint/checkpoint.py start-ducklake /mnt/jobs/run-42 /mnt/warehouse/lake.duckdb facts --schema main --every 4
+python3 tools/query_checkpoint/checkpoint.py status /mnt/jobs/run-42
+python3 tools/query_checkpoint/checkpoint.py resume /mnt/jobs/run-42
+```
+
+Omit `--snapshot` to select the latest committed snapshot at submission, or pass a snapshot ID. Submission transactionally copies the DuckDB-backed metadata catalog into the job before publishing it. This one-time copy includes catalog-resident rows. The data and delete files stay in DuckLake storage. Copying metadata fixes the physical layout for the job, including when the warehouse later compacts files or flushes inline rows. The worker checks the catalog copy's SHA-256, table UUID, snapshot and DuckLake extension revision on each attempt. Submission needs read access to the source catalog. After publication the worker opens its private copy, and warehouse writers can update the original catalog. Submission time, disk usage and restart hashing depend on catalog size.
+
+**Keep the referenced data and delete files available until the job finishes.** A catalog copy cannot prevent another process from vacuuming an object. The replacement needs the same worker, extension, job volume and access to those file paths. A missing file needed for the remainder fails the attempt. Restoring access allows a retry from the last successful checkpoint. These tests exercise a local DuckDB metadata catalog and local data paths. PostgreSQL metadata, S3 permissions, AWS CSI and Karpenter interruption delivery need deployment-specific tests.
+
+The DuckLake reader applies field-ID mapping, defaults and deletes. The job stores the next file ordinal and next row-group number with the partial aggregates. A replacement skips completed files. Inside a partially read Parquet file it advances over completed groups using the reader's metadata before scheduling data I/O. Each catalog-resident inline table is one checkpoint unit. In the trace, a DuckLake cursor is `(file_ordinal << 32) + row_group`. The `status` command reports the two fields separately.
+
 ## What survives eviction
 
 - The controller hashes the input at ingestion. Each worker checks the job's query, executable fingerprint, input identity, size and modification time. The storage owner must protect the ingested file from modification or replacement. Restoring intentionally avoids a second hash pass over the Parquet data.
@@ -54,10 +73,14 @@ The tests use a stock DuckDB Python release as an independent result oracle. Com
 
 ```sh
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/test_recovery.py
+build/resume/query_checkpoint --install-ducklake
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/test_ducklake.py
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/benchmark.py --repeats 3
 ```
 
 The suite exercises a live kill, deterministic mid-group kills, interrupted SQLite transactions, lost acknowledgements, final publication, multiple replacements, concurrent workers, graceful pause, input and build mismatches, state corruption and SQL edge cases. Each attempt gets a new working directory. `DUCKDB_CP_TRACE=1` enables diagnostics on stderr. The test-only `DUCKDB_CP_STOP=mid_group:6` stops the process immediately after consuming its first decoded chunk of group 6. Other injection points are `write:N`, `committed:N`, `final_write:N` and `final_commit:N`, where N is the next row group.
+
+The DuckLake suite uses the public CLI and independently calculates all result rows and SQL types with stock DuckDB at the selected snapshot. It covers historical writes, both Parquet and Puffin deletes, inline data and flushes, compaction, partitioning, schema evolution, expiration with retained files, missing objects, copied-catalog corruption, and repeated worker replacement. Separate fault tests make an already checkpointed file unavailable and damage an already checkpointed row group. Both replacements must still return the original snapshot result. All 39 DuckLake recovery tests and 21 single-file recovery tests passed on macOS and Linux ARM64. On the fork, 41 upstream DuckLake SQL tests passed 1,638 assertions.
 
 The benchmark reports JSON lines. It checks each result against stock DuckDB, tests the native plan and the resumable plan at several cadences, and kills workers 25%, 50% and 75% through the scan. It reports elapsed time including worker startup, time to first decode, query, restore and checkpoint durations, peak resident memory, cumulative serialized payload bytes, SQLite file size and the work repeated on restart. Serialized bytes exclude filesystem and journal overhead.
 
@@ -75,12 +98,57 @@ On an arm64 macOS host, three runs of the default benchmark used 1,048,576 rows,
 
 At cadence 8, kills during groups 16, 32 and 48 each repeated one partially decoded group. Their replacements skipped 16, 32 and 48 full groups respectively. Median launch-to-first-decode times were 329, 314 and 311 ms. The standalone state restoration step took under 1 ms at this cardinality.
 
+### Checkpoint overhead and asynchronous writes
+
+In a separate local ARM64 macOS benchmark, one worker scanned 1,048,576 rows in 64 Parquet row groups. The table shows median query times across five runs after warm-up. The native and resumable columns used the same grouping keys and produced the same typed results.
+
+| Distinct keys | Native query | Resumable with final save only | Resumable with a save every 8 groups |
+| ---: | ---: | ---: | ---: |
+| 2,049 | 18.5 ms | 42.1 ms | 51.6 ms |
+| 65,537 | 28.1 ms | 89.7 ms | 276.0 ms |
+
+Each save rewrites the accumulated groups. Over eight saves, the smaller aggregation serialized 0.52 MiB and the larger one serialized 16.50 MiB. The [individual timing samples](measurements/parquet-overhead-macos.json) also record whole-worker CPU, elapsed time, and peak RSS.
+
+The current scan waits for each checkpoint to commit. A proposed asynchronous design would capture an immutable aggregate buffer and its matching cursor at a row-group boundary. One background writer could checksum and commit that buffer while the query scans the next group. The scan would wait at the following checkpoint boundary if the writer fell behind. A pause or final result would wait for the required commit. Capturing the buffer still takes time and memory. This design has yet to be implemented or benchmarked.
+
+### Sizing a small worker for eviction
+
+For the supported one-file `GROUP BY`, start with a one-worker pod limited to 1 vCPU and 1 GiB. A provisional routing rule is to flag a job at 3 million distinct grouping keys and split it or give it more memory above 4 million. The current worker saves 33 bytes of aggregate state per key and also needs memory for the live aggregation and SQLite. This rule is specific to this operator and still needs validation on the intended Kubernetes volume under simultaneous drains.
+
+The shipped Linux ARM64 worker ran in a Docker cgroup with one CPU, a 1 GiB hard memory limit, swap disabled, and a local Linux volume. Each successful trial saved a full-size checkpoint, updated almost every key, received `SIGTERM` partway through a 16,384-row Parquet row group, committed a second checkpoint, and exited. The harness checked the durable cursor, status, and payload size afterward.
+
+| Live keys | Checkpoint payload | Signal to durable commit | Peak worker RSS |
+| ---: | ---: | ---: | ---: |
+| 1,048,576 | 33 MiB | 0.33–0.38 s | 196 MiB or less |
+| 3,145,728 | 99 MiB | 1.07–1.12 s | 520 MiB or less |
+| 4,194,304 | 132 MiB | 1.40–1.45 s | 683 MiB or less |
+| 5,242,880 | 165 MiB | 1.80–1.90 s | 845 MiB or less |
+| 5,767,168 | 181.5 MiB if serialized | Kernel OOM kill before the first save | — |
+
+All tested sizes from 5,767,168 through 8,388,608 keys failed with a cgroup OOM kill. For admission, estimate the number of distinct grouping keys. For a running job, `checkpoint.py status` exposes `state_bytes`. Dividing by 33 gives the exact key count at the last committed checkpoint. The live count can grow between checkpoints and is available inside the operator as `state.groups.size()`.
+
+To repeat the timing inside the target CPU and memory limits, select a directory on the actual PVC. Run representative concurrent workers on the same storage if several pods normally drain together.
+
+```sh
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/benchmark_eviction.py \
+  --directory /mnt/jobs --keys 1048576 3145728 4194304 --repeats 10
+```
+
+To measure DuckLake on the same volume, add `--ducklake` to the benchmark command. This generates the fixture through the DuckLake writer and times a SIGTERM during the second pass over its keys. In three runs on the shipped Linux ARM64 image with 1 vCPU, a 1 GiB limit, no swap and a local Docker volume, 1,048,576 keys committed in 0.324–0.329 seconds. At 4,194,304 keys the 132 MiB save took 1.42–1.51 seconds from signal to commit, the worker exited within 2.52 seconds, and peak worker RSS was 720 MiB or less. These timings exclude job submission and pod scheduling. [DuckLake timing samples](measurements/ducklake-eviction-linux-1cpu-1gib.jsonl)
+
+For an initial deadline estimate, divide the state bytes by the effective checkpoint throughput measured under load. Use payload bytes divided by the wall time for a complete save, including serialization, SQLite journaling and sync. For 4,194,304 keys, a 132 MiB payload consumes 120 seconds at 1.1 MiB/s, or 20 seconds at 6.6 MiB/s. Allow additional time for notice delivery, reaching a row-group boundary, an in-flight checkpoint, and shutdown. Measure the tail of signal-to-commit time in production. A periodic checkpoint on surviving storage lets the replacement replay from the preceding cursor when the last save misses its deadline.
+
+With more memory, the current representation also imposes a size ceiling. The SQLite library in the shipped Linux image has a 1,000,000,000-byte row limit, so the payload and row metadata must fit just under 30.31 million keys. An unrestricted macOS ARM64 run at 30,294,016 keys saved 999,702,528 bytes in 10.73 seconds from signal to commit and peaked at 4.24 GiB of worker RSS. The small-pod limit arrives much earlier.
+
 ## Two-node Kubernetes test
 
 ```sh
 docker build -t duckdb-query-checkpoint:proof -f tools/query_checkpoint/Dockerfile .
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/kind_smoke.py
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/kind_smoke.py --ducklake
 ```
+
+The DuckLake variant uses two data files and a delete, then commits new data to the source after killing the original worker. In the Linux ARM64 run, the replacement on the other node decoded groups 4–12 of the first file and groups 0–12 of the second. All 67 result rows and their three SQL types matched the original snapshot. Both pods had limits of one CPU and 1 GiB.
 
 The smoke test creates an isolated two-node kind cluster with a temporary kubeconfig, runs the query on one node, force-deletes its pod while group 6 is in flight, and starts the replacement on the other node. It compares every result row and type with stock DuckDB and requires the replacement trace to start at group 4. The local persistent volume exposes the same host directory on both nodes. The script removes its cluster afterward. Pass `--node-image` to use a cached kind node image. If Docker runs in a VM, `--shared-parent` selects a directory mounted at the same absolute path on the host and in the VM.
 

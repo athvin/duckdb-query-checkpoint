@@ -1,0 +1,6 @@
+{"repeat": 1, "keys": 1048576, "payload_bytes": 34603008, "first_save_s": 0.308379, "replacement_save_s": 0.327004, "signal_to_commit_s": 0.328041, "signal_to_exit_s": 0.496043, "peak_worker_rss_bytes": 243585024}
+{"repeat": 2, "keys": 1048576, "payload_bytes": 34603008, "first_save_s": 0.272794, "replacement_save_s": 0.322901, "signal_to_commit_s": 0.323932, "signal_to_exit_s": 0.487302, "peak_worker_rss_bytes": 243789824}
+{"repeat": 3, "keys": 1048576, "payload_bytes": 34603008, "first_save_s": 0.269965, "replacement_save_s": 0.32382, "signal_to_commit_s": 0.324832, "signal_to_exit_s": 0.487953, "peak_worker_rss_bytes": 243785728}
+{"repeat": 1, "keys": 4194304, "payload_bytes": 138412032, "first_save_s": 1.256249, "replacement_save_s": 1.499698, "signal_to_commit_s": 1.500996, "signal_to_exit_s": 2.510125, "peak_worker_rss_bytes": 754196480}
+{"repeat": 2, "keys": 4194304, "payload_bytes": 138412032, "first_save_s": 1.181977, "replacement_save_s": 1.421247, "signal_to_commit_s": 1.422597, "signal_to_exit_s": 2.381801, "peak_worker_rss_bytes": 754204672}
+{"repeat": 3, "keys": 4194304, "payload_bytes": 138412032, "first_save_s": 1.191964, "replacement_save_s": 1.440923, "signal_to_commit_s": 1.442291, "signal_to_exit_s": 2.405299, "peak_worker_rss_bytes": 754200576}
