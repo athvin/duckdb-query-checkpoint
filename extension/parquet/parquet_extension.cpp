@@ -1,4 +1,7 @@
 #include "parquet_extension.hpp"
+#ifdef DUCKDB_QUERY_CHECKPOINT
+#include "query_checkpoint.hpp"
+#endif
 
 #include <stdint.h>
 #include <string>
@@ -1064,6 +1067,9 @@ static unique_ptr<FunctionData> ParquetCopyFromBind(ClientContext &context, Copy
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
+#ifdef DUCKDB_QUERY_CHECKPOINT
+	query_checkpoint::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()));
+#endif
 	auto &db_instance = loader.GetDatabaseInstance();
 	auto &fs = db_instance.GetFileSystem();
 	fs.RegisterCompressionFilesystem(make_uniq<ZStdFileSystem>());

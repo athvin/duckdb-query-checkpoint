@@ -14,3 +14,7 @@ if(BUILD_SHELL)
 endif()
 
 add_subdirectory(cpp)
+
+if(BUILD_QUERY_CHECKPOINT)
+  add_subdirectory(query_checkpoint)
+endif()

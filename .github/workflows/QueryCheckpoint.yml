@@ -1,0 +1,33 @@
+name: Query checkpoint recovery
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'src/**'
+      - 'extension/parquet/**'
+      - 'tools/CMakeLists.txt'
+      - 'tools/query_checkpoint/**'
+      - '.github/workflows/QueryCheckpoint.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libsqlite3-dev
+          python -m pip install duckdb==2.0.1
+      - run: |
+          cmake -S . -B build/resume -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DDUCKDB_EXPLICIT_VERSION=v2.0.1 -DBUILD_QUERY_CHECKPOINT=ON -DBUILD_UNITTESTS=OFF \
+            "-DSTATICALLY_LINK_EXTENSIONS=core_functions parquet"
+          cmake --build build/resume --target query_checkpoint -j2
+      - run: python tools/query_checkpoint/test_recovery.py

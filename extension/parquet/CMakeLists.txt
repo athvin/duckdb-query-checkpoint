@@ -88,7 +88,16 @@ if(NOT CLANG_TIDY)
       ../../third_party/brotli/dec/bit_reader.cpp)
 endif()
 
+if(BUILD_QUERY_CHECKPOINT)
+  find_package(SQLite3 REQUIRED)
+  list(APPEND PARQUET_EXTENSION_FILES query_checkpoint/checkpoint_operator.cpp
+       query_checkpoint/checkpoint_store.cpp)
+  set_property(SOURCE parquet_extension.cpp APPEND PROPERTY COMPILE_DEFINITIONS DUCKDB_QUERY_CHECKPOINT)
+endif()
 build_extension_library(parquet ${PARQUET_EXTENSION_FILES})
+if(BUILD_QUERY_CHECKPOINT)
+  target_link_libraries(parquet_extension SQLite::SQLite3)
+endif()
 target_link_libraries(parquet_loadable_extension duckdb_mbedtls duckdb_zstd)
 
 install(

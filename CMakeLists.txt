@@ -597,6 +597,7 @@ option(BUILD_MAIN_DUCKDB_LIBRARY
        "Build the main duckdb library and executable." TRUE)
 option(BUILD_EXTENSIONS_ONLY
        "Build all extension as linkable, and don't build core." FALSE)
+option(BUILD_QUERY_CHECKPOINT "Build the POSIX resumable Parquet query worker" OFF)
 option(BUILD_BENCHMARKS "Enable building of the benchmark suite." FALSE)
 option(GENERATE_EXTENSION_ENTRIES "Build for generating extension_entries.hpp"
        FALSE)

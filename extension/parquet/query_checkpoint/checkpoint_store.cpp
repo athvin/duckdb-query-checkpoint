@@ -1,0 +1,294 @@
+#include "query_checkpoint.hpp"
+#include "mbedtls_wrapper.hpp"
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace duckdb {
+namespace query_checkpoint {
+using Hash = duckdb_mbedtls::MbedTlsWrapper::SHA256State;
+
+volatile std::sig_atomic_t terminate_requested = 0;
+
+void Trace(const char *name, idx_t number) {
+	if (std::getenv("DUCKDB_CP_TRACE")) {
+		std::fprintf(stderr, "%s %llu\n", name, static_cast<unsigned long long>(number));
+		std::fflush(stderr);
+	}
+}
+
+void Boundary(const char *name, idx_t group, sqlite3 *uncommitted) {
+	// A test process can stop this worker at an instruction boundary, then SIGCONT or SIGKILL it.
+	const char *target = std::getenv("DUCKDB_CP_STOP");
+	if (target && string(target) == string(name) + ":" + std::to_string(group)) {
+		// Reproduce eviction after dirty SQLite pages hit disk, even on hosts with a large page cache.
+		if (uncommitted && sqlite3_db_cacheflush(uncommitted) != SQLITE_OK) {
+			throw std::runtime_error(sqlite3_errmsg(uncommitted));
+		}
+		std::fprintf(stderr, "STOP %s %llu\n", name, static_cast<unsigned long long>(group));
+		std::fflush(stderr);
+		std::raise(SIGSTOP);
+	}
+}
+
+static string Hex(Hash &hash) {
+	char result[64];
+	hash.FinishHex(result);
+	return string(result, sizeof(result));
+}
+
+static string Digest(const string &str) {
+	Hash hash;
+	hash.AddString(str);
+	return Hex(hash);
+}
+
+static string BinaryHash(const string &path) {
+	std::ifstream file(path, std::ios::binary);
+	if (!file) {
+		throw std::runtime_error("cannot open worker executable for build fingerprint");
+	}
+	Hash hash;
+	char buffer[65536];
+	while (file.read(buffer, sizeof(buffer)) || file.gcount()) {
+		hash.AddBytes(reinterpret_cast<const_data_ptr_t>(buffer), file.gcount());
+	}
+	if (!file.eof()) {
+		throw std::runtime_error("cannot read worker executable");
+	}
+	return Hex(hash);
+}
+
+class Statement {
+public:
+	Statement(sqlite3 *db, const char *sql) : db(db) {
+		Check(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr));
+	}
+	~Statement() {
+		sqlite3_finalize(stmt);
+	}
+	bool Row() {
+		int rc = sqlite3_step(stmt);
+		if (rc == SQLITE_ROW) {
+			return true;
+		}
+		if (rc != SQLITE_DONE) {
+			Check(rc);
+		}
+		return false;
+	}
+	void Check(int rc) {
+		if (rc != SQLITE_OK) {
+			throw std::runtime_error(sqlite3_errmsg(db));
+		}
+	}
+	string Text(int i) {
+		auto p = sqlite3_column_text(stmt, i);
+		return p ? string(reinterpret_cast<const char *>(p), sqlite3_column_bytes(stmt, i)) : "";
+	}
+	idx_t Number(int i) {
+		auto n = sqlite3_column_int64(stmt, i);
+		if (sqlite3_column_type(stmt, i) != SQLITE_INTEGER || n < 0) {
+			throw std::runtime_error("invalid checkpoint integer");
+		}
+		return static_cast<idx_t>(n);
+	}
+	sqlite3 *db;
+	sqlite3_stmt *stmt = nullptr;
+};
+
+static void Exec(sqlite3 *db, const char *sql) {
+	if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+		throw std::runtime_error(sqlite3_errmsg(db));
+	}
+}
+
+Store::Store(const string &dir, const string &binary) : directory(dir) {
+	try {
+		lock_fd = open((dir + "/worker.lock").c_str(), O_CREAT | O_RDWR, 0600);
+		if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+			throw std::runtime_error("cannot acquire job lock: " + string(strerror(errno)));
+		}
+		if (sqlite3_open_v2((dir + "/state.sqlite").c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+			throw std::runtime_error("cannot open job state");
+		}
+		sqlite3_busy_timeout(db, 10000);
+		Exec(db, "PRAGMA synchronous=FULL");
+		Statement s(db, "SELECT input_hash, bytes, mtime_ns, sql, identity, cadence, build FROM job WHERE id=1");
+		if (!s.Row()) {
+			throw std::runtime_error("missing job manifest");
+		}
+		auto input_hash = s.Text(0);
+		auto size = s.Number(1);
+		auto mtime = s.Number(2);
+		query = s.Text(3);
+		identity = s.Text(4);
+		cadence = s.Number(5);
+		auto build = BinaryHash(binary);
+		if (build != s.Text(6) || input_hash.size() != 64 ||
+		    input_hash.find_first_not_of("0123456789abcdef") != string::npos ||
+		    identity != Digest("qcp/1\n" + build + "\n" + input_hash + "\n" + std::to_string(size) + "\n" +
+		                       std::to_string(mtime) + "\n" + query)) {
+			throw std::runtime_error("input, query or worker build differs from job manifest");
+		}
+		path = dir + "/" + input_hash + ".parquet";
+		struct stat st;
+		if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0222) || idx_t(st.st_size) != size) {
+			throw std::runtime_error("immutable Parquet input changed or unavailable");
+		}
+#ifdef __APPLE__
+		auto ts = st.st_mtimespec;
+#else
+		auto ts = st.st_mtim;
+#endif
+		if (idx_t(ts.tv_sec) * 1000000000ULL + ts.tv_nsec != mtime) {
+			throw std::runtime_error("immutable Parquet input modification time changed");
+		}
+	} catch (...) {
+		Close();
+		throw;
+	}
+}
+
+void Store::Close() {
+	if (db) {
+		sqlite3_close(db);
+	}
+	if (lock_fd >= 0) {
+		close(lock_fd);
+	}
+}
+Store::~Store() {
+	Close();
+}
+
+// Each record contains flags, signed key, count, and low/high words of the HUGEINT (little endian).
+static void Word(string &out, uint64_t n) {
+	for (int i = 0; i < 8; i++) {
+		out.push_back(static_cast<char>(n & 255));
+		n >>= 8;
+	}
+}
+
+static uint64_t ReadWord(const unsigned char *p) {
+	uint64_t n = 0;
+	for (int i = 7; i >= 0; i--) {
+		n = (n << 8) | p[i];
+	}
+	return n;
+}
+
+static string Seal(const string &identity, idx_t generation, idx_t next, bool complete, const void *bytes, size_t len) {
+	Hash hash;
+	hash.AddString(identity + "\n" + std::to_string(generation) + "/" + std::to_string(next) +
+	               (complete ? "/1\n" : "/0\n"));
+	if (len) {
+		hash.AddBytes(static_cast<const_data_ptr_t>(bytes), len);
+	}
+	return Hex(hash);
+}
+
+void Store::Restore(Groups &groups, idx_t total) {
+	const auto start = std::chrono::steady_clock::now();
+	string status;
+	{
+		Statement s(db, "SELECT generation, cursor, status, payload, checksum FROM progress WHERE id=1");
+		if (!s.Row()) {
+			throw std::runtime_error("missing checkpoint");
+		}
+		generation = s.Number(0);
+		next = s.Number(1);
+		status = s.Text(2);
+		complete = status == "complete";
+		auto p = static_cast<const unsigned char *>(sqlite3_column_blob(s.stmt, 3));
+		auto len = static_cast<size_t>(sqlite3_column_bytes(s.stmt, 3));
+		if (next > total || (complete && next != total) || (!complete && status != "paused" && status != "running") ||
+		    sqlite3_column_type(s.stmt, 3) != SQLITE_BLOB || len % 33 ||
+		    Seal(identity, generation, next, complete, p, len) != s.Text(4)) {
+			throw std::runtime_error("invalid checkpoint cursor, state or checksum");
+		}
+		for (size_t pos = 0; pos < len; pos += 33) {
+			const auto row = p + pos;
+			Aggregate agg;
+			agg.has_sum = row[0] & 2;
+			agg.count = static_cast<int64_t>(ReadWord(row + 9));
+			agg.sum = hugeint_t(static_cast<int64_t>(ReadWord(row + 25)), ReadWord(row + 17));
+			auto key = std::make_pair(bool(row[0] & 1), static_cast<int64_t>(ReadWord(row + 1)));
+			if (row[0] > 3 || agg.count <= 0 || (!key.first && key.second) || (!agg.has_sum && agg.sum != 0) ||
+			    !groups.emplace(key, agg).second) {
+				throw std::runtime_error("invalid checkpoint aggregate");
+			}
+		}
+	}
+	if (status == "paused") {
+		Exec(db, "UPDATE progress SET status='running' WHERE id=1");
+	}
+	Trace("restored", next);
+	Trace("restore_us",
+	      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+bool Store::Requested() {
+	Statement s(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL LIMIT 1");
+	return s.Row();
+}
+
+void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
+	const auto start = std::chrono::steady_clock::now();
+	string bytes;
+	bytes.reserve(groups.size() * 33);
+	for (const auto &row : groups) {
+		const auto &agg = row.second;
+		bytes.push_back((row.first.first ? 1 : 0) | (agg.has_sum ? 2 : 0));
+		Word(bytes, row.first.second);
+		Word(bytes, agg.count);
+		Word(bytes, agg.sum.lower);
+		Word(bytes, agg.sum.upper);
+	}
+	auto gen = generation + 1;
+	auto checksum = Seal(identity, gen, cursor, final, bytes.data(), bytes.size());
+	Exec(db, "BEGIN IMMEDIATE");
+	try {
+		Statement request(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL AND pause=1 LIMIT 1");
+		bool pause = request.Row() || terminate_requested;
+		Statement write(db, "UPDATE progress SET generation=?,cursor=?,status=?,payload=?,checksum=? WHERE id=1");
+		write.Check(sqlite3_bind_int64(write.stmt, 1, gen));
+		write.Check(sqlite3_bind_int64(write.stmt, 2, cursor));
+		write.Check(sqlite3_bind_text(write.stmt, 3,
+		                              final   ? "complete"
+		                              : pause ? "paused"
+		                                      : "running",
+		                              -1, SQLITE_STATIC));
+		write.Check(sqlite3_bind_blob64(write.stmt, 4, bytes.empty() ? "" : bytes.data(), bytes.size(), SQLITE_STATIC));
+		write.Check(sqlite3_bind_text(write.stmt, 5, checksum.c_str(), -1, SQLITE_STATIC));
+		write.Row();
+		Exec(
+		    db,
+		    "UPDATE requests SET acknowledged=(SELECT generation FROM progress WHERE id=1) WHERE acknowledged IS NULL");
+		Boundary(final ? "final_write" : "write", cursor, db);
+		Exec(db, "COMMIT");
+		generation = gen;
+		next = cursor;
+		complete = final;
+		paused = pause && !final;
+	} catch (...) {
+		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		throw;
+	}
+	Trace("checkpoint", cursor);
+	Trace("snapshot_bytes", bytes.size());
+	Trace("checkpoint_us",
+	      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+	Boundary(final ? "final_commit" : "committed", cursor);
+}
+} // namespace query_checkpoint
+} // namespace duckdb
