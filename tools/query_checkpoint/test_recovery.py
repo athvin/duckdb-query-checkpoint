@@ -275,6 +275,52 @@ class Recovery(unittest.TestCase):
         self.assertEqual(metrics(trace.read_text(), "decoded"), list(range(4)))
         self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(4, self.total)))
 
+    def test_idle_scan_completes_while_control_queue_is_locked(self):
+        self.fixture(every=0)
+        proc, trace, output = self.stopped("mid_group:1")
+        with contextlib.closing(sqlite3.connect(self.job / "control.sqlite")) as queue:
+            queue.execute("BEGIN EXCLUSIVE")
+            proc.send_signal(signal.SIGCONT)
+            self.assertEqual(proc.wait(timeout=5), 0, trace.read_text())
+        self.verify_rows(output.read_text())
+        self.assertEqual(metrics(trace.read_text(), "checkpoint"), [])
+        self.assertEqual(self.status()["state_bytes"], 0)
+
+    def test_queued_pause_survives_loss_of_notification_before_restart(self):
+        self.fixture(every=0)
+        with self.assertRaisesRegex(TimeoutError, "remains queued"):
+            cp.request(self.job, True, 0)
+        (self.job / "control.notify").write_bytes(b"\x00")
+        paused = subprocess.run(self.argv(), capture_output=True, text=True, timeout=10)
+        self.assertEqual(paused.returncode, 0, paused.stderr)
+        self.assertEqual(self.status()["status"], "paused")
+        with contextlib.closing(cp.connect(self.job)) as db:
+            self.assertEqual(db.execute("SELECT through_id,generation FROM control_ack").fetchall(), [(1, 1)])
+        self.run_attempt()
+        self.assertEqual(self.status()["generation"], 1)
+
+    def test_uncommitted_notification_does_not_trigger_a_save(self):
+        self.fixture(every=0)
+        proc, trace, out = self.stopped("mid_group:1")
+        with cp.notify_worker(self.job), contextlib.closing(sqlite3.connect(self.job / "control.sqlite")) as queue:
+            queue.execute("INSERT INTO pending(pause) VALUES(1)")
+            queue.rollback()
+        proc.send_signal(signal.SIGCONT)
+        self.assertEqual(proc.wait(10), 0, trace.read_text())
+        self.verify_rows(out.read_text())
+        self.assertEqual(self.status()["generation"], 0)
+        self.assertEqual((self.job / "control.notify").read_bytes(), b"\x00")
+
+    def test_sigterm_pauses_even_when_manual_sender_holds_notification_lock(self):
+        self.fixture(every=0)
+        proc, trace, _ = self.stopped("mid_group:2")
+        with cp.notify_worker(self.job):
+            proc.terminate()
+            proc.send_signal(signal.SIGCONT)
+            self.assertEqual(proc.wait(10), 0, trace.read_text())
+        self.assertEqual(metrics(trace.read_text(), "pause_durable"), [3])
+        self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(3, self.total)))
+
     def test_checkpoint_request_continues_and_term_pauses(self):
         self.fixture(every=100)
         proc, trace, out = self.stopped("mid_group:2")

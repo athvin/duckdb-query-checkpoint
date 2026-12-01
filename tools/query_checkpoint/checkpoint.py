@@ -38,6 +38,8 @@ SELECT p.id,p.generation,p.cursor,
        p.payload,p.checksum FROM progress p JOIN attempts a USING(id);
 CREATE TABLE control_ack(through_id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
 CREATE TABLE requests(id INTEGER PRIMARY KEY, pause INTEGER NOT NULL, acknowledged INTEGER);
+CREATE TRIGGER use_control_queue BEFORE INSERT ON requests BEGIN
+ SELECT RAISE(ABORT, 'use the checkpoint command to notify the worker'); END;
 """
 
 
@@ -142,6 +144,10 @@ def create(job, source, worker, cadence=DEFAULT_CADENCE, query=QUERY, *, lake=No
             queue.execute(
                 f"CREATE TABLE pending(id INTEGER PRIMARY KEY AUTOINCREMENT,pause INTEGER NOT NULL{pause_check})"
             )
+        with (stage / "control.notify").open("xb") as notice:
+            notice.write(b"\0")
+            notice.flush()
+            os.fsync(notice.fileno())
         sync_dir(stage)
         stage.rename(job)
         sync_dir(job.parent)
@@ -405,6 +411,21 @@ def status(db):
     return result
 
 
+@contextmanager
+def notify_worker(job):
+    try:
+        notice = (job / "control.notify").open("r+b", buffering=0)
+    except FileNotFoundError:
+        yield  # Older jobs poll their SQLite queues directly.
+        return
+    with notice:
+        fcntl.flock(notice, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Set the hint before the commit so a requester killed just after committing cannot lose the wakeup.
+        if notice.write(b"\x01") != 1:
+            raise OSError("could not notify checkpoint worker")
+        yield
+
+
 def request(job, pause, timeout):
     deadline = time.monotonic() + timeout
     if not math.isfinite(timeout) or timeout < 0:
@@ -418,7 +439,7 @@ def request(job, pause, timeout):
                 if token is None and separate:
                     # Enqueue before touching the potentially locked checkpoint database.
                     uri = (job / "control.sqlite").resolve().as_uri() + "?mode=rw"
-                    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as queue, queue:
+                    with notify_worker(job), closing(sqlite3.connect(uri, uri=True, timeout=0)) as queue, queue:
                         try:
                             inserted = queue.execute("INSERT INTO pending(pause) VALUES(?)", (int(pause),)).lastrowid
                         except sqlite3.IntegrityError as error:
@@ -457,6 +478,8 @@ def request(job, pause, timeout):
                     sqlite3.SQLITE_LOCKED,
                 ):
                     raise
+            except BlockingIOError:
+                pass  # Another sender or the worker is inspecting the notification.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
