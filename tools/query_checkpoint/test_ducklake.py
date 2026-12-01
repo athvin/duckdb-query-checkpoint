@@ -455,6 +455,9 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
     def test_missing_control_queue_is_reported(self):
         self.fixture(files=0)
         self.pin()
+        for invalid in (float("nan"), float("inf"), -1):
+            with self.assertRaisesRegex(ValueError, "finite and nonnegative"):
+                cp.request(self.job, True, invalid)
         (self.job / "control.sqlite").unlink()
         with self.assertRaisesRegex(ValueError, "control queue is missing"):
             cp.request(self.job, True, 1)

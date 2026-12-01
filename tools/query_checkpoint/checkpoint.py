@@ -394,8 +394,8 @@ def status(db):
 
 def request(job, pause, timeout):
     deadline = time.monotonic() + timeout
-    if timeout < 0:
-        raise ValueError("timeout must be nonnegative")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and nonnegative")
     with closing(connect(job)) as db:
         db.execute("PRAGMA busy_timeout=0")
         separate = (job / "control.sqlite").is_file()
