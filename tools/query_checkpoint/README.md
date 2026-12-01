@@ -71,7 +71,9 @@ Each job copies the active **local data files and delete files** for its table a
 
 Allow PVC space for the private catalog and all selected compressed objects, the SQLite state and rollback journal, and a pending result alongside any previously published result. Submission reads and writes the selected input once per private copy. Each native launch adds one complete input read for verification, including completed files. Keep the job at the same absolute mount path on replacements and protect it against concurrent external edits. This implementation supports local DuckDB-backed metadata and POSIX-accessible files. Remote object URIs and PostgreSQL catalogs require a separate integration.
 
-The DuckLake reader applies field-ID mapping, defaults and deletes. The job stores the next file ordinal and next row-group number with the partial aggregates. A replacement skips completed files. Inside a partially read Parquet file it advances over completed groups using the reader's metadata before scheduling data I/O. Each catalog-resident inline table is one checkpoint unit. In the trace, a DuckLake cursor is `(file_ordinal << 32) + row_group`. The `status` command reports the two fields separately.
+In three local Linux ARM64 trials at 1 vCPU and 1 GiB, preparing a 6,291,456-row table with one 54.4 MiB Parquet file took 0.64–1.05 seconds and added 54.4 MiB of private object data per job, plus metadata. The source was mounted from the host and the destination was a Docker volume. The eviction benchmark also reports `prepare_seconds` and `private_input_bytes` for measurements on a warehouse PVC. [Pinning measurements](measurements/ducklake-private-pin-linux-arm64.jsonl)
+
+The DuckLake reader applies field-ID mapping, defaults and deletes. The job stores the next file ordinal and next row-group number with the partial aggregates. After verifying the private object hashes, the query scan skips completed files. Inside the current Parquet file it uses metadata to skip decoding completed row groups. Each catalog-resident inline table is one checkpoint unit. In the trace, a DuckLake cursor is `(file_ordinal << 32) + row_group`. The `status` command reports the two fields separately.
 
 ## What survives eviction
 
@@ -261,3 +263,24 @@ The preceding build recorded 23 Linux ARM64 worker attempts with 1 vCPU, 1 GiB a
 | Private ext4 volume with 64 KiB free | 3 | 6 | All six pause saves hit ENOSPC | After space was freed, all six returned the exact result |
 
 In the early-write case, each worker received SIGTERM with 1.70 MiB in its new rollback journal. It finished that periodic save, processed the next group and made a second durable save for the pause. At 4,194,304 keys this took 84.35 seconds from signal to durable pause. With the 2 MiB/s cap, process exit was observed about 131 seconds after SIGTERM. The harness sent SIGKILL at its 120-second cutoff. A full-save deadline and a correct recovery are separate properties. Keep periodic checkpoints on storage that survives node loss and budget for replay from the last successful one. These samples describe the tested query and devices. EKS, EBS CSI and Karpenter timing require a staging measurement.
+
+### Recovery after the fixes
+
+All 81 tests in the query checkpoint suite passed on macOS ARM64. The upstream DuckDB aggregation and Parquet selection passed 250 assertions in seven cases. The upstream DuckLake selection passed 1,638 assertions in 41 cases. The fork regressions include a still-open warehouse writer, a catalog replaced at the same path and snapshot number, equal-length object changes, lost preparation and result acknowledgements, a corrupted published result, queue contention, and repeated losses before or during scanning.
+
+Eight Kubernetes cases returned the 102 expected groups and matching SQL types at snapshot 2. Forced interruptions produced exit 78 on the first node, then a supervised Job finished on a second node labelled for on-demand capacity. Restarting the supervisor adopted the completed Job. In the abrupt kind node-loss case, the replacement first decoded group 4 about 57.8 seconds after Docker recorded the original node's exit. The kind nodes shared host storage. [Kubernetes results](measurements/ducklake-job-recovery-kind-arm64.jsonl)
+
+All 23 Linux pressure attempts recovered the exact results with one vCPU and 1 GiB per worker, 3,145,728 or 4,194,304 distinct keys and 262,144-row groups. Each experiment interrupted two or three workers together. Separate experiment groups shared the Docker Desktop host. The native fault harness allowed 120 seconds from signal for these measurements. The managed runner has its own configurable shutdown budget. [Per-attempt measurements](measurements/ducklake-drain-recovery-linux-arm64.jsonl)
+
+| Storage and signal point | Attempts | Signal to durable pause | Outcome |
+|---|---:|---|---|
+| Local volume, mid-group or late in a save | 6 | 0.10–2.14 s | All paused |
+| 8 MiB/s, mid-group | 3 | 26.42–35.11 s | Saved at the next group boundary |
+| 8 MiB/s, early in the current save | 3 | 24.66–32.93 s | Acknowledged the same generation |
+| 8 MiB/s, late in the current save | 3 | 0.04–3.85 s | Acknowledged the same generation |
+| 2 MiB/s, mid-group at 3,145,728 keys | 1 | 102.76 s | Paused before the 120 s cutoff |
+| 2 MiB/s, mid-group at 4,194,304 keys | 1 | Exceeded 120 s | Replayed from durable cursor 16 |
+| 64 KiB free, aggregate still needs to be written | 3 | Save failed with ENOSPC | Recovered after space was freed |
+| 64 KiB free, aggregate already written | 3 | 0.15–0.23 s | Acknowledged the same generation |
+
+At 4,194,304 keys, an early-in-save interruption on the 8 MiB/s device took 32.93 seconds in this run. The preceding build took 84.35 seconds in the corresponding test. Recording pause status on a small, separate SQLite page lets the worker finish the save already underway. At 2 MiB/s both jobs exceeded the managed runner’s default 90-second budget. The 3,145,728-key job fit in the native harness’s 120-second window on this run and exceeded it in the preceding build. Use a prior durable checkpoint for recovery when that margin is too small. No production EKS, EBS CSI or Karpenter timings are included in these measurements.

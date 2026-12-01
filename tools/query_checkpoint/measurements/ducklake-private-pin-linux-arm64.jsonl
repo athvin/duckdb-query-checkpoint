@@ -1,0 +1,3 @@
+{"repeat": 1, "platform": "Docker Desktop Linux ARM64", "cpu_limit": 1, "memory_gib": 1, "rows": 6291456, "keys": 3145728, "parquet_group_rows": 262144, "objects": 1, "private_input_bytes": 57056505, "prepare_seconds": 1.051}
+{"repeat": 2, "platform": "Docker Desktop Linux ARM64", "cpu_limit": 1, "memory_gib": 1, "rows": 6291456, "keys": 3145728, "parquet_group_rows": 262144, "objects": 1, "private_input_bytes": 57056505, "prepare_seconds": 0.717}
+{"repeat": 3, "platform": "Docker Desktop Linux ARM64", "cpu_limit": 1, "memory_gib": 1, "rows": 6291456, "keys": 3145728, "parquet_group_rows": 262144, "objects": 1, "private_input_bytes": 57056505, "prepare_seconds": 0.638}

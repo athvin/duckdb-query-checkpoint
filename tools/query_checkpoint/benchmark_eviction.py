@@ -47,7 +47,14 @@ def pause(worker, job, keys):
                     sizes.append(int(fields[1]))
                 elif fields[0] == "peak_rss_bytes":
                     peak_rss = int(fields[1])
-                elif fields[0] not in {"decoded", "checkpoint", "pause_durable", "restore_us", "restored", "query_us"}:
+                elif fields[0] not in {
+                    "decoded",
+                    "checkpoint",
+                    "pause_durable",
+                    "restore_us",
+                    "restored",
+                    "query_us",
+                }:
                     raise RuntimeError(line.strip())
             rc = proc.wait()
             exited = time.monotonic()
@@ -134,11 +141,25 @@ def main():
             for repeat in range(args.repeats):
                 with tempfile.TemporaryDirectory(dir=root) as directory:
                     job = Path(directory) / "job"
+                    prepare_started = time.monotonic()
                     if args.ducklake:
                         cp.create_lake(job, source, "main", "facts", worker, keys // ROW_GROUP_SIZE)
                     else:
                         cp.create(job, source, worker, keys // ROW_GROUP_SIZE)
-                    print(json.dumps({"repeat": repeat + 1, **pause(worker, job, keys)}), flush=True)
+                    prepare_seconds = time.monotonic() - prepare_started
+                    files = (job / "objects").iterdir() if args.ducklake else job.glob("*.parquet")
+                    input_bytes = sum(path.stat().st_size for path in files)
+                    print(
+                        json.dumps(
+                            {
+                                "repeat": repeat + 1,
+                                "prepare_seconds": round(prepare_seconds, 3),
+                                "private_input_bytes": input_bytes,
+                                **pause(worker, job, keys),
+                            }
+                        ),
+                        flush=True,
+                    )
             source.unlink()
 
 
