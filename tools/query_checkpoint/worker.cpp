@@ -214,6 +214,9 @@ int main(int argc, char **argv) {
 			Checked(con.Query("SET enable_profiling='json'"));
 			Checked(con.Query("SET profiling_output=" + Value(profile).ToSQLString()));
 		}
+		if (argc == 2) {
+			store.WatchRequests();
+		}
 		const auto start = std::chrono::steady_clock::now();
 		auto result = argc == 2 ? Execute(con, store)
 		                        : (store.lake_catalog.empty() ? con.Query(store.query, Value(store.path))

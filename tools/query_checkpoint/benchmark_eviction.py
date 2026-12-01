@@ -18,14 +18,15 @@ import checkpoint as cp
 ROW_GROUP_SIZE = 16_384
 
 
-def pause(worker, job, keys):
-    groups = keys // ROW_GROUP_SIZE
-    # Almost every aggregate has changed since the preceding full-size checkpoint.
+def pause(worker, job, keys, *, shutdown_only=False, row_group_size=ROW_GROUP_SIZE):
+    groups = keys // row_group_size
+    expected_saves = 1 if shutdown_only else 2
+    # Signal in the penultimate group, after every key has entered the aggregate.
     target = 2 * groups - 2
     env = {**os.environ, "DUCKDB_CP_TRACE": "1", "DUCKDB_CP_STOP": f"mid_group:{target}"}
     snapshots = []
     sizes = []
-    start = committed = peak_rss = None
+    start = committed = durable = peak_rss = None
     with subprocess.Popen(
         [str(worker), str(job)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env
     ) as proc:
@@ -41,6 +42,8 @@ def pause(worker, job, keys):
                     proc.send_signal(signal.SIGCONT)
                 elif fields == ["checkpoint", str(target + 1)]:
                     committed = time.monotonic()
+                elif fields == ["pause_durable", str(target + 1)]:
+                    durable = time.monotonic()
                 elif fields[0] == "checkpoint_us":
                     snapshots.append(int(fields[1]) / 1e6)
                 elif fields[0] == "snapshot_bytes":
@@ -69,11 +72,12 @@ def pause(worker, job, keys):
         rc
         or start is None
         or committed is None
+        or durable is None
         or peak_rss is None
-        or len(snapshots) != 2
-        or sizes != [33 * keys] * 2
+        or len(snapshots) != expected_saves
+        or sizes != [33 * keys] * expected_saves
         or status["status"] != "paused"
-        or status["generation"] != 2
+        or status["generation"] != expected_saves
         or status["next_row_group"] != target + 1
         or status["state_bytes"] != sizes[-1]
     ):
@@ -82,8 +86,9 @@ def pause(worker, job, keys):
         "keys": keys,
         "payload_bytes": sizes[-1],
         "first_save_s": snapshots[0],
-        "replacement_save_s": snapshots[1],
+        "replacement_save_s": None if shutdown_only else snapshots[1],
         "signal_to_commit_s": round(committed - start, 6),
+        "signal_to_durable_pause_s": round(durable - start, 6),
         "signal_to_exit_s": round(exited - start, 6),
         "peak_worker_rss_bytes": peak_rss,
     }
@@ -117,10 +122,16 @@ def main():
     parser.add_argument("--keys", type=int, nargs="+", default=[2**20, 2**22, 2**23])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--ducklake", action="store_true", help="measure a pinned DuckLake table")
+    parser.add_argument(
+        "--shutdown-only", action="store_true", help="measure the first save with periodic saves disabled"
+    )
+    parser.add_argument("--row-group-size", type=int, default=ROW_GROUP_SIZE)
     args = parser.parse_args()
-    if args.repeats < 1 or any(n < 2 * ROW_GROUP_SIZE or n % ROW_GROUP_SIZE for n in args.keys):
+    if args.row_group_size < 2048 or args.row_group_size % 2048:
+        parser.error("row-group size must be a positive multiple of 2048")
+    if args.repeats < 1 or any(n < 2 * args.row_group_size or n % args.row_group_size for n in args.keys):
         parser.error(
-            f"use positive repeats and key counts that are multiples of {ROW_GROUP_SIZE}, at least twice that size"
+            f"use positive repeats and key counts that are multiples of {args.row_group_size}, at least twice that size"
         )
     worker = args.worker.resolve()
     with tempfile.TemporaryDirectory(dir=args.directory) as tmp:
@@ -129,7 +140,7 @@ def main():
             source = root / (f"lake-{keys}.ducklake" if args.ducklake else "source.parquet")
             # Release the fixture generator's memory before running the constrained worker.
             generator = multiprocessing.get_context("spawn").Process(
-                target=make_fixture, args=(source, keys, args.ducklake)
+                target=make_fixture, args=(source, keys, args.ducklake, args.row_group_size)
             )
             generator.start()
             generator.join()
@@ -139,10 +150,11 @@ def main():
                 with tempfile.TemporaryDirectory(dir=root) as directory:
                     job = Path(directory) / "job"
                     prepare_started = time.monotonic()
+                    cadence = 0 if args.shutdown_only else keys // args.row_group_size
                     if args.ducklake:
-                        cp.create_lake(job, source, "main", "facts", worker, keys // ROW_GROUP_SIZE)
+                        cp.create_lake(job, source, "main", "facts", worker, cadence)
                     else:
-                        cp.create(job, source, worker, keys // ROW_GROUP_SIZE)
+                        cp.create(job, source, worker, cadence)
                     prepare_seconds = time.monotonic() - prepare_started
                     files = (job / "objects").iterdir() if args.ducklake else job.glob("*.parquet")
                     input_bytes = sum(path.stat().st_size for path in files)
@@ -150,9 +162,17 @@ def main():
                         json.dumps(
                             {
                                 "repeat": repeat + 1,
+                                "cadence": cadence,
+                                "row_group_size": args.row_group_size,
                                 "prepare_seconds": round(prepare_seconds, 3),
                                 "private_input_bytes": input_bytes,
-                                **pause(worker, job, keys),
+                                **pause(
+                                    worker,
+                                    job,
+                                    keys,
+                                    shutdown_only=args.shutdown_only,
+                                    row_group_size=args.row_group_size,
+                                ),
                             }
                         ),
                         flush=True,

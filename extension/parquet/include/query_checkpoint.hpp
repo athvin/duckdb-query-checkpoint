@@ -40,6 +40,7 @@ public:
 
 	void BindLayout(const string &layout);
 	void Restore(Groups &groups, idx_t total);
+	void WatchRequests();
 	bool Requested();
 	void Publish(const Groups &groups, idx_t next_group);
 	void RecordOutputCompletion();
@@ -51,6 +52,8 @@ public:
 	bool complete = false, paused = false, stalled = false;
 
 private:
+	bool CheckRequestQueue();
+	bool RefreshNotification();
 	idx_t SampleControl(bool &pause);
 	void Acknowledge(idx_t through, idx_t gen);
 	sqlite3 *control = nullptr;
@@ -59,6 +62,8 @@ private:
 	string layout_checksum;
 	bool has_output_table = false;
 	int lock_fd = -1;
+	int notify_fd = -1;
+	uint8_t *notification = nullptr;
 	void Close();
 };
 

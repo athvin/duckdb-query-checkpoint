@@ -10,6 +10,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -225,6 +226,12 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 }
 
 void Store::Close() {
+	if (notification) {
+		munmap(notification, 1);
+	}
+	if (notify_fd >= 0) {
+		close(notify_fd);
+	}
 	if (control) {
 		sqlite3_close(control);
 	}
@@ -372,13 +379,69 @@ void Store::Acknowledge(idx_t through, idx_t gen) {
 	}
 }
 
-bool Store::Requested() {
+void Store::WatchRequests() {
+	if (!control) {
+		return;
+	}
+	notify_fd = open((directory + "/control.notify").c_str(), O_RDWR);
+	if (notify_fd >= 0) {
+		struct stat st;
+		if (fstat(notify_fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 1) {
+			throw IOException("invalid checkpoint notification file");
+		}
+		auto mapping = mmap(nullptr, 1, PROT_READ | PROT_WRITE, MAP_SHARED, notify_fd, 0);
+		if (mapping == MAP_FAILED) {
+			throw IOException("cannot map checkpoint notification: %s", strerror(errno));
+		}
+		notification = static_cast<uint8_t *>(mapping);
+		// The byte is a hint. Reconstruct it from the durable queue on every launch.
+		RefreshNotification();
+	} else if (errno != ENOENT) {
+		throw IOException("cannot open checkpoint notification: %s", strerror(errno));
+	}
+}
+
+bool Store::CheckRequestQueue() {
 	bool pause = false;
-	if (SampleControl(pause) > acknowledged) {
-		return true;
+	auto pending = SampleControl(pause) > acknowledged;
+	if (pending || notification) {
+		return pending;
 	}
 	Statement s(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL LIMIT 1");
 	return s.Row();
+}
+
+bool Store::RefreshNotification() {
+	// A sender holds this lock from before setting the byte through its queue commit.
+	if (flock(notify_fd, LOCK_EX | LOCK_NB) != 0) {
+		if (errno == EWOULDBLOCK || errno == EINTR) {
+			*notification = 1; // Retry even if this was the initial queue check.
+			return false;
+		}
+		throw IOException("cannot lock checkpoint notification: %s", strerror(errno));
+	}
+	bool pending;
+	try {
+		pending = CheckRequestQueue();
+		if (*notification != pending) {
+			*notification = pending;
+		}
+	} catch (...) {
+		flock(notify_fd, LOCK_UN);
+		throw;
+	}
+	if (flock(notify_fd, LOCK_UN) != 0) {
+		throw IOException("cannot unlock checkpoint notification: %s", strerror(errno));
+	}
+	return pending;
+}
+
+bool Store::Requested() {
+	if (!notification) {
+		return CheckRequestQueue(); // Jobs prepared before the notification file existed.
+	}
+	const volatile uint8_t *hint = notification;
+	return *hint && RefreshNotification();
 }
 
 void Store::Publish(const Groups &groups, idx_t cursor) {

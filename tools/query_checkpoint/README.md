@@ -104,6 +104,25 @@ The benchmark reports JSON lines. It checks each result against stock DuckDB, te
 
 ### Uninterrupted query time compared with stock DuckDB 2.0.1
 
+On a local macOS ARM64 host we compared the previous worker (`bf7b4f14e5`) with the notification-enabled worker, ordinary execution in the updated fork, and the stock 2.0.1 release. All four ran one thread on the same DuckLake snapshot. Each input contained 1,048,576 rows in 64 row groups. The previous and updated workers had byte-identical private data objects. Each query returned the same types and rows as stock. Every uninterrupted resumable run finished with generation, saved cursor and payload bytes all zero.
+
+| Distinct grouping keys including NULL | Stock | Updated fork, ordinary | Previous fork, resumable | Updated fork, resumable | Change vs. previous | Change vs. stock |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,049 consecutive | 17.97 ms | 18.58 ms | 19.79 ms | 18.16 ms | −8.3% | +1.0% |
+| 65,537 consecutive | 29.39 ms | 29.36 ms | 30.72 ms | 29.18 ms | −5.0% | −0.7% |
+| 65,537 widely distributed | 25.29 ms | 24.97 ms | 27.23 ms | 26.29 ms | −3.5% | +3.9% |
+
+Each cell is the median of 12 measured runs after one warm-up per mode. Execution order rotated, each process started with fresh job metadata, and row-group tracing was off. DuckDB’s JSON profiler measured SQL through result materialization using the C++ connection API. These times exclude submission, worker startup, input verification, control setup, stdout and the completion receipt. The sparse-key case still took 1.32 ms longer than ordinary execution in the same binary. [Individual query timings including warm-ups](measurements/reader-notification-ducklake-macos.csv)
+
+In a separate first-save test, the worker received `SIGTERM` during the penultimate 262,144-row group of a DuckLake input with 2,097,152 rows and 1,048,576 distinct keys. All three attempts saved one 33 MiB aggregate and paused at the next boundary. Signal to durable pause took 0.277–0.304 s on local storage. This measures worker time after signal delivery. The Karpenter notice and EBS latency require a staging measurement. [Individual shutdown timings](measurements/shutdown-first-save-ducklake-macos.jsonl)
+
+```sh
+python3 tools/query_checkpoint/benchmark_eviction.py --ducklake --keys 1048576 \
+    --row-group-size 262144 --shutdown-only --repeats 3
+```
+
+### Historical uninterrupted timings with per-boundary SQLite polling
+
 The stock release, the fork’s ordinary query path (`--native`), and the fork’s default resumable worker each ran the same `GROUP BY k` with `count(*)` and `sum(v)`. All three used one thread and the same pinned DuckLake snapshot on macOS ARM64. Each input contained 1,048,576 rows in 64 Parquet row groups. The stock engine came from the DuckDB 2.0.1 release wheel (source revision `8d78114e90`). Each engine executed through the C++ connection API.
 
 | Distinct keys including NULL | Stock | Fork, ordinary | Fork, resumable | Resumable vs. stock |
@@ -255,7 +274,9 @@ A submitter using an **offline, closed catalog** can instead run `checkpoint.py 
 
 Set `restartPolicy: Never` for each attempt. On SIGTERM the managed runner gives the worker up to `--pause-budget` seconds (default 90) to finish a save. After that it requests SIGKILL and returns retry code 75 when the child exits. A signal while preparing a cold job cancels the unpublished attempt. No watchdog can bound kernel I/O stalls, guarantee notice delivery or provide two minutes after Kubernetes signals the pod. Configure the budget below the actual remaining grace period, after any preStop work. The Kubernetes supervisor defaults the pod grace period to 120 seconds and sets the default worker budget to the smaller of 90 seconds and grace minus five seconds, with a floor of zero.
 
-External checkpoint requests go into a separate SQLite database. A request can enter the queue while the aggregate database is locked. A timeout after insertion leaves it queued. If a pause arrives during a periodic save, the worker can acknowledge the generation just committed and exit at that cursor. The scan thread still waits for the save.
+On new jobs, an uninterrupted scan reads the process's `SIGTERM` flag and one shared notification byte at each row-group boundary. The worker checks the durable request queue once before scanning. A manual `checkpoint` command sets the byte before it commits its request to a separate SQLite database. A short file lock protects that sequence. When the reader sees the byte it tries the lock without waiting, then verifies the request in SQLite. A stale notification is cleared. A replacement reconstructs the notification from the queue before scanning. Jobs created without the notification file retain per-boundary polling.
+
+Use the matching `checkpoint.py checkpoint` command or `checkpoint.request()` API on the worker's job volume for manual requests. The worker and sender need coherent POSIX shared mappings and `flock` on that volume. A request can enter the queue while the aggregate database is locked. A timeout after insertion leaves it queued. If a pause arrives during a periodic save, the worker can acknowledge the generation just committed and exit at that cursor. Shutdown still waits for a durable save.
 
 When periodic saves are enabled, repeated interrupted starts at the same cursor shorten the interval to one row group. If three consecutive retries still start at that cursor, it exits with code 78 to request stable capacity. The managed runner also counts ungraceful losses before the scan starts, including losses during private input verification. Run the supervisor with the original Job JSON, a dedicated on-demand node pool and an accessible PVC in a compatible zone. It submits the primary Job, observes it, and can submit one stable Job after interrupted retries. It checks Job identity on supervisor restart. The on-demand pool must satisfy the remaining affinity, taints and resource requests in the template. The client needs permission to create and read Jobs and list Pods in the namespace.
 

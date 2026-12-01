@@ -675,9 +675,13 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.assertEqual(sorted(result.read_bytes().splitlines()), sorted(expected.splitlines()))
         self.assertEqual(self.status()["generation"], 0)
 
-    def test_explicit_pause_acknowledges_durable_generation(self):
+    def test_legacy_queue_without_notification_acknowledges_durable_generation(self):
         self.fixture()
         self.pin(every=0)
+        # Older manifests accepted requests directly in the state database.
+        (self.job / "control.notify").unlink()
+        with closing(cp.connect(self.job)) as db, db:
+            db.execute("DROP TRIGGER use_control_queue")
         with self.stopped("mid_group:2") as proc:
             with closing(cp.connect(self.job)) as db, db:
                 token = db.execute("INSERT INTO requests(pause) VALUES(1)").lastrowid
