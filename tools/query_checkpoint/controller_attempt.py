@@ -114,7 +114,7 @@ checkpoint.main()
                 cp.sync_dir = after_rename
             else:
                 os.environ["DUCKDB_CP_STOP"] = (
-                    f"final_commit:{os.environ['FINAL_CURSOR']}" if case == "final" else "mid_group:6"
+                    f"output_commit:{os.environ['FINAL_CURSOR']}" if case == "final" else "mid_group:6"
                 )
             if case in ("term", "evict", "spot", "consolidation"):
                 threading.Thread(target=release_on_term, args=(mark,), daemon=True).start()

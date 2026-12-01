@@ -23,7 +23,15 @@ def run(worker, job, scratch, expected, *, native=False, stop=None):
     args = [str(worker), str(job)] + (["--native"] if native else [])
     totals = {
         k: []
-        for k in ("decoded", "query_us", "peak_rss_bytes", "checkpoint_us", "restore_us", "snapshot_bytes")
+        for k in (
+            "decoded",
+            "query_us",
+            "native_interval_us",
+            "peak_rss_bytes",
+            "checkpoint_us",
+            "restore_us",
+            "snapshot_bytes",
+        )
     }
     first_ms = None
     start = time.perf_counter()
@@ -52,6 +60,9 @@ def run(worker, job, scratch, expected, *, native=False, stop=None):
     return {
         "elapsed_ms": round(elapsed, 2),
         "query_ms": round(totals["query_us"][0] / 1000, 3) if totals["query_us"] else None,
+        "native_intervals_ms": (
+            round(sum(totals["native_interval_us"]) / 1000, 3) if totals["native_interval_us"] else None
+        ),
         "peak_rss_bytes": next(iter(totals["peak_rss_bytes"]), None),
         "first_decode_ms": round(first_ms, 2) if first_ms is not None else None,
         "decoded": totals["decoded"],

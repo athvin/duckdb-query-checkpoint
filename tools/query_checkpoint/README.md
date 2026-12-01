@@ -1,6 +1,6 @@
 # Resuming a running DuckDB query
 
-This fork of DuckDB v2.0.1 can restart a Parquet or DuckLake aggregation in a fresh process after `SIGKILL`. It checkpoints while the aggregation is consuming input. Each snapshot contains the partial groups and the next row group to decode. The worker can also checkpoint on request and pause for a planned eviction.
+This fork of DuckDB v2.0.1 can pause a Parquet or DuckLake aggregation when a pod receives `SIGTERM`. By default the worker runs until shutdown or successful completion. Shutdown saves the partial groups and next input position on the job volume. A replacement resumes from that position. A successful query returns its SQL result without creating a final checkpoint.
 
 DuckDB’s SQL `CHECKPOINT` folds committed changes from the WAL into the database file. This fork also saves the in-flight query’s partial aggregates and input cursor to the job volume. A replacement worker can open that job and continue the aggregation.
 
@@ -10,7 +10,7 @@ The single-file input takes two nullable physical `BIGINT` columns and one threa
 SELECT k, count(*), sum(v) FROM read_parquet(?) GROUP BY k
 ```
 
-A pre-optimizer callback recognizes the bound scan, grouping key, aggregates and output bindings. On the checkpoint-enabled connection it selects `CHECKPOINT_PARQUET_AGGREGATE`. This DuckDB physical operator uses the native Parquet reader and accumulates a nullable key, a 64-bit count and a nullable signed 128-bit sum. The query executes as one SQL statement in each worker attempt. The optimizer uses the ordinary DuckDB plan on connections without an active checkpoint job. Unsupported checkpoint plans raise an error.
+A pre-optimizer callback validates the bound query and replaces its input scan on the checkpoint-enabled connection. DuckDB optimizes and executes the original grouped `count(*)` and `sum(v)`. The scan forwards data chunks and checks for checkpoint requests at completed row groups. When a save is due, the scan ends the current SQL statement at the recorded cursor. DuckDB returns one partial result per key. The worker combines these rows with previously saved groups and commits the combined result and cursor together. A continuing worker starts the next statement at that cursor. With the default settings and no interruption, one native aggregate scans the entire input and returns its result directly. If the worker restored earlier groups, it merges them with the remaining groups to produce the output. Unsupported query shapes raise an error.
 
 ## Build and run
 
@@ -24,7 +24,7 @@ cmake --build build/resume --target query_checkpoint shell -j4
 
 build/resume/duckdb -c "COPY (SELECT i%127 AS k, i AS v FROM range(4000000) t(i))
   TO '/tmp/checkpoint-input.parquet' (FORMAT parquet, ROW_GROUP_SIZE 4096)"
-python3 tools/query_checkpoint/checkpoint.py start /tmp/example-job /tmp/checkpoint-input.parquet --every 8
+python3 tools/query_checkpoint/checkpoint.py start /tmp/example-job /tmp/checkpoint-input.parquet
 ```
 
 The job directory is the durable job ID. `start` takes a previously unused directory name, ingests a read-only SHA-256-named input copy and creates generation zero. It publishes the job directory with a rename. A crash during ingestion allows a fresh `start` with the original input. Once the directory is published, use `resume`. Workers write typed tab-separated query results to stdout. With a different build directory, set `CHECKPOINT_WORKER` to the absolute worker executable.
@@ -33,12 +33,13 @@ Run the following from another terminal while the worker is active. The commands
 
 ```sh
 python3 tools/query_checkpoint/checkpoint.py status /tmp/example-job
-python3 tools/query_checkpoint/checkpoint.py checkpoint /tmp/example-job
 python3 tools/query_checkpoint/checkpoint.py checkpoint /tmp/example-job --pause
 python3 tools/query_checkpoint/checkpoint.py resume /tmp/example-job
 ```
 
-`checkpoint` returns the generation acknowledging the request. A timed-out request stays queued. `--pause` saves at the next row-group boundary and exits before claiming further input. The default periodic interval is eight row groups. An interval of zero saves on requests, graceful termination and completion. A worker receiving `SIGTERM` requests a pause. A worker receiving `SIGKILL` can only recover work it already made durable. If a request races with completion, the final generation satisfies it. Re-running a completed single-file Parquet job returns the saved SQL result without decoding completed groups.
+`--every 0` is the default. During execution, either `SIGTERM` or `checkpoint --pause` saves at a row-group boundary and exits. A plain `checkpoint` request to continue scanning requires an explicitly enabled periodic interval. Set `--every N` to a positive number to opt into periodic saves. A timed-out pause request stays queued. If completion wins a race with a pause request, the caller can observe the completed status. A hard kill can recover only from a checkpoint that finished before the kill.
+
+On success, the worker flushes the SQL output and records a small completion receipt. The last saved generation, cursor and aggregate payload stay untouched. `status` reports that durable cursor separately from `completed_cursor`, the end of the finished query. Standalone commands send output to stdout. Running them again reads from the last checkpoint, or from the beginning if there was none. The managed runner publishes and reuses `result.tsv`. If a shutdown interrupts output already being streamed, the worker saves the finished groups and exits with retry code 75. Consumers must discard the incomplete stream.
 
 ## Run on DuckLake
 
@@ -46,7 +47,7 @@ The same worker can run `SELECT k, count(*), sum(v) FROM lake.schema_name.table_
 
 ```sh
 build/resume/query_checkpoint --install-ducklake
-python3 tools/query_checkpoint/checkpoint.py start-ducklake /mnt/jobs/run-42 /mnt/warehouse/lake.duckdb facts --schema main --every 4
+python3 tools/query_checkpoint/checkpoint.py start-ducklake /mnt/jobs/run-42 /mnt/warehouse/lake.duckdb facts --schema main
 python3 tools/query_checkpoint/checkpoint.py status /mnt/jobs/run-42
 python3 tools/query_checkpoint/checkpoint.py resume /mnt/jobs/run-42
 ```
@@ -59,7 +60,6 @@ from checkpoint import prepare_ducklake  # tools/query_checkpoint on sys.path
 snapshot = prepare_ducklake(
     writer_connection, "/checkpoint/batch-42", "facts",
     sql="SELECT k, count(*), sum(v) FROM lake.main.facts GROUP BY k",
-    cadence=4,
 )
 ```
 
@@ -78,12 +78,12 @@ The DuckLake reader applies field-ID mapping, defaults and deletes. The job stor
 ## What survives eviction
 
 - For single-file Parquet, the controller hashes the input at ingestion. Each worker checks the job's query, executable fingerprint, input identity, size and modification time. The storage owner must protect the ingested file from modification or replacement. Restoring intentionally avoids a second hash pass over the Parquet data.
-- The worker acquires an exclusive kernel file lock for the job. It reads the checkpoint, checks its SHA-256 digest and bounds, rebuilds the group map and initializes the Parquet scan cursor directly. Workers can use different scratch directories. DuckLake jobs require the original job mount path.
+- The worker acquires an exclusive kernel file lock for the job. It reads the checkpoint, checks its SHA-256 digest and bounds, loads the saved group summaries and initializes the Parquet scan cursor directly. Workers can use different scratch directories. DuckLake jobs require the original job mount path.
 - Each generation writes the cursor, aggregate payload, checksum, completion flag and pending control acknowledgements in one synchronous SQLite transaction. A kill during the write recovers the preceding generation. A kill after commit recovers the newly committed generation even if the original worker never returned a result.
-- The payload uses 33 bytes per distinct key in a fixed little-endian representation. It includes validity bits for both the key and sum. Final publication reuses this representation. Output delivery may be repeated if a client retries after losing its connection.
-- The job directory must survive the pod and provide POSIX file locking, SQLite rollback-journal locking, atomic rename and durable synchronization. Mount it on the replacement only once the original writer has released its lock. An unplanned stop can repeat up to one interval of input, including the partially decoded group. With periodic checkpoints disabled, recovery goes back to the last explicit checkpoint or generation zero.
+- The payload uses 33 bytes per distinct key in a fixed little-endian representation. It includes validity bits for both the key and sum. The SQL output uses the worker’s tab-separated result format. Output delivery may be repeated if a client retries after losing its connection.
+- The job directory must survive the pod and provide POSIX file locking, SQLite rollback-journal locking, atomic rename and durable synchronization. Mount it on the replacement only once the original writer has released its lock. An unplanned stop can repeat up to one interval of input, including the partially decoded group. With the default settings, recovery uses the last shutdown checkpoint or starts at the beginning if none was saved.
 
-The current operator keeps all keys in memory and rewrites the entire accumulated state at every checkpoint. Both RAM and SQLite's maximum blob size limit cardinality. The worker requires the same executable bytes on resume. Globs, Hive partition paths, mutable inputs, joins, windows, external sorting, spilling and parallel pipelines are outside this proof. Applying this to another physical operator requires a recoverable input position and a serializable representation of all state that affects its remaining output.
+The worker holds the complete group summary in memory and rewrites it at each save. Merging a nonempty interval can temporarily hold the saved rows, interval rows and their combined result. Both RAM and SQLite's maximum blob size limit cardinality. The worker requires the same executable bytes on resume. Globs, Hive partition paths, mutable inputs, joins, windows, external sorting, spilling and parallel pipelines are outside this proof. Applying this to another physical operator requires a recoverable input position and a serializable representation of all state that affects its remaining output.
 
 ## Verify recovery
 
@@ -96,13 +96,52 @@ uv run --no-project --python 3.12 --with duckdb==2.0.1 python -m unittest discov
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/benchmark.py --repeats 3
 ```
 
-The suite exercises a live kill, deterministic mid-group kills, interrupted SQLite transactions, lost acknowledgements, final publication, multiple replacements, concurrent workers, graceful pause, input and build mismatches, state corruption and SQL edge cases. Each attempt gets a new working directory. `DUCKDB_CP_TRACE=1` enables diagnostics on stderr. The test-only `DUCKDB_CP_STOP=mid_group:6` stops the process immediately after consuming its first decoded chunk of group 6. Other injection points are `write:N`, `committed:N`, `final_write:N` and `final_commit:N`, where N is the next row group.
+The suite exercises a live kill, deterministic mid-group kills, interrupted SQLite transactions, lost acknowledgements, final publication, multiple replacements, concurrent workers, graceful pause, input and build mismatches, state corruption and SQL edge cases. Each attempt gets a new working directory. `DUCKDB_CP_TRACE=1` enables diagnostics on stderr. The test-only `DUCKDB_CP_STOP=mid_group:6` stops the process immediately after consuming its first decoded chunk of group 6. Use `write:N` and `committed:N` around a checkpoint, `output_write:N` and `output_commit:N` around the completion receipt at the end cursor, or `output_rows:N` after emitting a result chunk containing the Nth row.
 
 The DuckLake suite uses the public CLI and independently calculates all result rows and SQL types with stock DuckDB at the selected snapshot. It covers historical writes, both Parquet and Puffin deletes, inline data and flushes, compaction, partitioning, schema evolution, expiration with retained files, missing objects, copied-catalog corruption, and repeated worker replacement. Separate fault tests make an already checkpointed file unavailable and damage an already checkpointed row group. Both replacements must still return the original snapshot result. All 39 DuckLake recovery tests and 21 single-file recovery tests passed on macOS and Linux ARM64. On the fork, 41 upstream DuckLake SQL tests passed 1,638 assertions.
 
 The benchmark reports JSON lines. It checks each result against stock DuckDB, tests the native plan and the resumable plan at several cadences, and kills workers 25%, 50% and 75% through the scan. It reports elapsed time including worker startup, time to first decode, query, restore and checkpoint durations, peak resident memory, cumulative serialized payload bytes, SQLite file size and the work repeated on restart. Serialized bytes exclude filesystem and journal overhead.
 
-### Measured example
+### Uninterrupted query time compared with stock DuckDB 2.0.1
+
+The stock release, the fork’s ordinary query path (`--native`), and the fork’s default resumable worker each ran the same `GROUP BY k` with `count(*)` and `sum(v)`. All three used one thread and the same pinned DuckLake snapshot on macOS ARM64. Each input contained 1,048,576 rows in 64 Parquet row groups. The stock engine came from the DuckDB 2.0.1 release wheel (source revision `8d78114e90`). Each engine executed through the C++ connection API.
+
+| Distinct keys including NULL | Stock | Fork, ordinary | Fork, resumable | Resumable vs. stock |
+|---|---:|---:|---:|---:|
+| 2,049, consecutive | 19.80 ms | 20.05 ms | 21.98 ms | +11.0% |
+| 65,537, consecutive | 31.18 ms | 29.78 ms | 31.40 ms | +0.7% |
+| 65,537, widely distributed | 28.38 ms | 26.75 ms | 29.04 ms | +2.3% |
+
+Each median uses nine measured runs after one warm-up. Execution order rotated, and each process started from fresh job metadata. Times use DuckDB’s JSON profiler (`query.total_time`) through SQL result materialization. They exclude job preparation, worker launch, pre-query input verification, output delivery and the completion receipt. Row-group tracing was disabled. Every run matched stock’s typed rows. Every resumable job completed with generation zero and zero saved aggregate bytes. Against ordinary execution in the same fork binary, resumability added 1.6–2.3 ms on these inputs. [Individual timings](measurements/shutdown-only-stock-ducklake-macos.csv)
+
+### Historical DuckLake timings with a mandatory final checkpoint
+
+The physical-plan tests compare the operator DuckDB actually executed on each input with the one it used in ordinary execution. The Parquet fixtures exercise both `PERFECT_HASH_GROUP_BY` and `HASH_GROUP_BY`. The pinned DuckLake fixture selected `HASH_GROUP_BY` in both modes. [Physical-plan tests](test_native_group_by.py)
+
+These medians use the local macOS ARM64 worker, one thread, one pinned DuckLake table, 1,048,576 input rows and 64 row groups. Each case had a warm-up and five measured runs in rotating order. The ordinary column uses the same executable and pinned input. The resumable column before saving measures a single statement through scan, request polling, aggregation and result materialization. The final-save column also includes sorting the group summaries, their durable SQLite publication and preparing the returned result. All outputs matched stock DuckDB, including SQL types. Workers ran with row-group tracing enabled. Submission, input verification, process startup and writing stdout are outside these timers. [Individual DuckLake timings](measurements/native-group-by-ducklake-macos.csv)
+
+| Grouping keys including NULL | Ordinary query in the fork | Resumable query through aggregation, before final save | Resumable including final save | Cached custom aggregate including final save |
+|---|---:|---:|---:|---:|
+| 2,049 consecutive | 19.2 ms | 22.5 ms | 23.8 ms | 21.7 ms |
+| 65,537 consecutive | 30.7 ms | 35.1 ms | 51.3 ms | 41.9 ms |
+| 65,537 widely distributed | 27.0 ms | 31.7 ms | 48.3 ms | 63.5 ms |
+
+With a cadence of eight, each DuckLake run wrote nine generations, including the final one. The resumable worker executed one native aggregate per generation. Median times for that cadence were 46.3, 200.1 and 214.2 ms respectively. The previous cached worker took 29.4, 156.8 and 192.2 ms. Each new interval incurs binding, scan initialization and merging with the saved groups. These measurements do not establish a two-minute drain deadline on EKS. To inspect the physical plan of the last executed interval, set `DUCKDB_CP_PROFILE` to an absolute path ending in `.json` when launching the worker.
+
+#### What runs before a save
+
+In this earlier build, the timer stopped before the worker sorted, merged and published the partial groups. On a fresh DuckLake job, the timed scan recorded a digest of the input file order in SQLite so a cursor can identify the same file on restart. At row-group boundaries the scan checks the in-memory termination flag and polls SQLite for external save requests.
+
+A diagnostic build returned the native SQL result directly and skipped final publication. Each run started from the same pinned input and fresh generation-zero metadata. All rows and types matched stock DuckDB, and every run ended with cursor, generation and payload length all zero. The figures below are median statement times from eight measured runs in rotating order after a warm-up, with row-group tracing disabled. The last column also skips the input-layout check and external request polling for diagnosis. [Per-run measurements](measurements/native-group-by-before-save-macos.csv)
+
+| Grouping keys including NULL | Ordinary query | Resumable, zero checkpoints | Resumable with both checks bypassed |
+|---|---:|---:|---:|
+| 2,049 consecutive | 18.66 ms | 21.81 ms | 19.17 ms |
+| 65,537 widely distributed | 26.72 ms | 30.13 ms | 29.02 ms |
+
+Across these fixtures the 65 request checks took 1.13–1.22 ms in total. Binding the file order took 0.98–1.06 ms. Separate operator profiles of the distributed-key query spent 10.61 ms in ordinary hash aggregation and 10.51 ms in resumable hash aggregation. Their input scans took 12.29 ms and 15.03 ms respectively. These local timings include ordinary run-to-run variation.
+
+### Historical benchmark of the custom aggregate
 
 On an arm64 macOS host, three runs of the default benchmark used 1,048,576 rows, 64 row groups and 2,049 distinct keys including NULL. Median timings below came from a development machine with other builds running. Query time includes binding, optimization, execution and result materialization. Worker startup includes hashing the executable.
 
@@ -118,7 +157,7 @@ At cadence 8, kills during groups 16, 32 and 48 each repeated one partially deco
 
 ### Checkpoint overhead and asynchronous writes
 
-In a separate local ARM64 macOS benchmark, one worker scanned 1,048,576 rows in 64 Parquet row groups. The table shows median query times across five runs after warm-up. The native and resumable columns used the same grouping keys and produced the same typed results.
+The following timings are the baseline before the group lookup and checkpoint serialization changes. One local ARM64 macOS worker scanned 1,048,576 rows in 64 Parquet row groups. The table shows median query times across five runs after warm-up. The native and resumable columns used the same grouping keys and produced the same typed results.
 
 | Distinct keys | Native query | Resumable with final save only | Resumable with a save every 8 groups |
 | ---: | ---: | ---: | ---: |
@@ -129,9 +168,39 @@ Each save rewrites the accumulated groups. Over eight saves, the smaller aggrega
 
 The current scan waits for each checkpoint to commit. A proposed asynchronous design would capture an immutable aggregate buffer and its matching cursor at a row-group boundary. One background writer could checksum and commit that buffer while the query scans the next group. The scan would wait at the following checkpoint boundary if the writer fell behind. A pause or final result would wait for the required commit. Capturing the buffer still takes time and memory. This design has yet to be implemented or benchmarked.
 
+### Historical comparison after caching custom group lookups
+
+The earlier experimental worker cached frequently used group addresses in a bounded 1 MiB lookup table on 64-bit hosts. It wrote typed output vectors and encoded each 33-byte checkpoint record in one append. Its ordered group map held every key, and every save waited for durable commit.
+
+These are median query times in milliseconds for a local DuckDB-backed DuckLake on ARM64 macOS. The native column runs the ordinary plan on the same pinned input with one thread. The baseline worker is from commit `959463e086`. Each column has one warm-up and five measured runs in rotating order. Every run checked all result rows and SQL types against stock DuckDB. Query time excludes job preparation, input verification, process startup and client delivery.
+
+| Grouping keys | Native | Before, final save only | After, final save only | After, save every 32 row groups | After, save every 8 row groups |
+|---|---:|---:|---:|---:|---:|
+| 2,048 consecutive keys and NULL | 19.7 | 48.3 | 22.9 | 27.0 | 30.4 |
+| 65,536 consecutive keys and NULL | 29.3 | 81.9 | 44.1 | 66.7 | 157.7 |
+| 65,536 widely distributed keys and NULL | 25.8 | 140.4 | 74.0 | 95.1 | 210.0 |
+
+The fixture uses 1,048,576 rows in 64 data row groups. Non-null keys cycle through 2,048 or 65,536 values. The distributed case hashes those same 65,536 values into signed BIGINTs. For the larger consecutive-key case, median time outside the instrumented final save was 31.6 ms, compared with 29.3 ms for native execution. For the distributed keys those figures were 56.8 and 25.8 ms. Workload selection therefore needs to account for key distribution as well as cardinality and storage throughput. The CSV includes matching Parquet controls, per-run timing and peak worker memory. [Individual measurements](measurements/group-lookup-macos.csv)
+
+### Historical custom-aggregate timings with zero saved progress
+
+The worker in this earlier experiment published a final checkpoint even with `--every 0`. To isolate execution, two benchmark-only builds skipped the final publication and returned the result directly. The private builds used the same input, one thread and the same query timer. The request queue was empty. Each run matched stock DuckDB’s rows and SQL types and left the durable generation, cursor and payload length at zero. Job preparation and input verification were outside the timer.
+
+These are median milliseconds across eight runs after warm-up, with rotating treatment order. The first two columns use ordinary execution in the same fork binary, with the checkpoint optimizer hook disabled or enabled. The last two columns opt in to resumable aggregation.
+
+| Grouping keys | Ordinary, hook off | Ordinary, hook on | Resumable, pushed fork | Resumable, local optimization |
+|---|---:|---:|---:|---:|
+| 2,048 consecutive keys and NULL | 18.2 | 18.2 | 46.1 | 19.7 |
+| 65,536 consecutive keys and NULL | 29.4 | 29.0 | 62.4 | 29.3 |
+| 65,536 distributed keys and NULL | 25.4 | 25.6 | 119.0 | 48.3 |
+
+Original per-run timings include job preparation time and worker wall time as separate columns. [Zero-checkpoint measurements](measurements/no-query-checkpoint-macos.csv)
+
+A second experiment changed one part of the pushed worker at a time. With 65,536 widely distributed keys plus NULL, the pushed resumable operator took 117.5 ms. Disabling request polling at row-group boundaries gave 117.3 ms. Caching group lookups alone gave 51.5 ms while retaining request polling, the original sum and result emission. Ordinary execution took 26.4 ms. DuckDB planned a hash group by for this fixture and a perfect hash group by for the smaller consecutive-key fixture. The pushed resumable operator uses an ordered tree for both and looks up the group for each input row. [Lookup and polling measurements](measurements/no-query-checkpoint-lookup-macos.csv)
+
 ### Sizing a small worker for eviction
 
-For the supported one-file `GROUP BY`, start with a one-worker pod limited to 1 vCPU and 1 GiB. A provisional routing rule is to flag a job at 3 million distinct grouping keys and split it or give it more memory above 4 million. The current worker saves 33 bytes of aggregate state per key and also needs memory for the live aggregation and SQLite. This rule is specific to this operator and still needs validation on the intended Kubernetes volume under simultaneous drains.
+For the supported one-file `GROUP BY`, start with a one-worker pod limited to 1 vCPU and 1 GiB. A provisional routing rule is to flag a job at 3 million distinct grouping keys and split it or give it more memory above 4 million. The current worker saves 33 bytes of aggregate state per key and also needs memory for the live aggregation and SQLite. These thresholds come from the earlier custom aggregate. The native aggregate and its merge step need fresh Linux memory and simultaneous-drain measurements before applying these thresholds.
 
 The shipped Linux ARM64 worker ran in a Docker cgroup with one CPU, a 1 GiB hard memory limit, swap disabled, and a local Linux volume. Each successful trial saved a full-size checkpoint, updated almost every key, received `SIGTERM` partway through a 16,384-row Parquet row group, committed a second checkpoint, and exited. The harness checked the durable cursor, status, and payload size afterward.
 
@@ -143,7 +212,7 @@ The shipped Linux ARM64 worker ran in a Docker cgroup with one CPU, a 1 GiB hard
 | 5,242,880 | 165 MiB | 1.80–1.90 s | 845 MiB or less |
 | 5,767,168 | 181.5 MiB if serialized | Kernel OOM kill before the first save | — |
 
-All tested sizes from 5,767,168 through 8,388,608 keys failed with a cgroup OOM kill. For admission, estimate the number of distinct grouping keys. For a running job, `checkpoint.py status` exposes `state_bytes`. Dividing by 33 gives the exact key count at the last committed checkpoint. The live count can grow between checkpoints and is available inside the operator as `state.groups.size()`.
+All tested sizes from 5,767,168 through 8,388,608 keys failed with a cgroup OOM kill. For admission, estimate the number of distinct grouping keys. For a running job, `checkpoint.py status` exposes `state_bytes`. Dividing by 33 gives the exact key count at the last committed checkpoint. The live count can grow between checkpoints.
 
 To repeat the timing inside the target CPU and memory limits, select a directory on the actual PVC. Run representative concurrent workers on the same storage if several pods normally drain together.
 
@@ -176,19 +245,19 @@ For a Karpenter deployment the replacement needs the same worker image and survi
 
 ### Kubernetes Job retries
 
-When the writer has prepared the job on its PVC, use the catalog path, snapshot ID and cadence returned or supplied at submission. A replacement only needs the prepared job and the same image. The original warehouse can be offline.
+When the writer has prepared the job on its PVC, use the catalog path and snapshot ID from submission. Omitting `--every` on a retry reuses the interval recorded for that job, including jobs prepared with a positive interval. A replacement only needs the prepared job and the same image. The original warehouse can be offline.
 
 ```sh
-run-ducklake /checkpoint/batch-42 /checkpoint/warehouse.duckdb facts --snapshot 42 --every 4 --pause-budget 90
+run-ducklake /checkpoint/batch-42 /checkpoint/warehouse.duckdb facts --snapshot 42 --pause-budget 90
 ```
 
 A submitter using an **offline, closed catalog** can instead run `checkpoint.py identify-ducklake CATALOG TABLE --snapshot N` once and pass its output as `--submission-sha256` in every attempt's `run-ducklake` arguments. The fingerprint covers the catalog file, snapshot, table identity and selected object contents. Keep the export immutable between fingerprinting and first publication. Even an unrelated change to the catalog file can require a new fingerprint. Fingerprinting reads and temporarily stages the selected objects, then the first attempt repeats that work to publish the job. Replacements verify the supplied identity against the job on the PVC.
 
-Set `restartPolicy: Never` and keep periodic checkpoints enabled. On SIGTERM the managed runner gives the worker up to `--pause-budget` seconds (default 90) to finish a save. After that it requests SIGKILL and returns retry code 75 when the child exits. A signal while preparing a cold job cancels the unpublished attempt. No watchdog can bound kernel I/O stalls, guarantee notice delivery or provide two minutes after Kubernetes signals the pod. Configure the budget below the actual remaining grace period, after any preStop work. The Kubernetes supervisor defaults the pod grace period to 120 seconds and sets the default worker budget to the smaller of 90 seconds and grace minus five seconds, with a floor of zero.
+Set `restartPolicy: Never` for each attempt. On SIGTERM the managed runner gives the worker up to `--pause-budget` seconds (default 90) to finish a save. After that it requests SIGKILL and returns retry code 75 when the child exits. A signal while preparing a cold job cancels the unpublished attempt. No watchdog can bound kernel I/O stalls, guarantee notice delivery or provide two minutes after Kubernetes signals the pod. Configure the budget below the actual remaining grace period, after any preStop work. The Kubernetes supervisor defaults the pod grace period to 120 seconds and sets the default worker budget to the smaller of 90 seconds and grace minus five seconds, with a floor of zero.
 
 External checkpoint requests go into a separate SQLite database. A request can enter the queue while the aggregate database is locked. A timeout after insertion leaves it queued. If a pause arrives during a periodic save, the worker can acknowledge the generation just committed and exit at that cursor. The scan thread still waits for the save.
 
-After repeated interrupted starts at the same cursor, the worker saves every row group. If three consecutive retries still start at that cursor, it exits with code 78 to request stable capacity. The managed runner also counts ungraceful losses before the scan starts, including losses during private input verification. Run the supervisor with the original Job JSON, a dedicated on-demand node pool and an accessible PVC in a compatible zone. It submits the primary Job, observes it, and can submit one stable Job after interrupted retries. It checks Job identity on supervisor restart. The on-demand pool must satisfy the remaining affinity, taints and resource requests in the template. The client needs permission to create and read Jobs and list Pods in the namespace.
+When periodic saves are enabled, repeated interrupted starts at the same cursor shorten the interval to one row group. If three consecutive retries still start at that cursor, it exits with code 78 to request stable capacity. The managed runner also counts ungraceful losses before the scan starts, including losses during private input verification. Run the supervisor with the original Job JSON, a dedicated on-demand node pool and an accessible PVC in a compatible zone. It submits the primary Job, observes it, and can submit one stable Job after interrupted retries. It checks Job identity on supervisor restart. The on-demand pool must satisfy the remaining affinity, taints and resource requests in the template. The client needs permission to create and read Jobs and list Pods in the namespace.
 
 For example, `batch-42.json` can use the prepared job above. Substitute the actual image digest, primary node pool and PVC name. Both pools need access to the image and PVC.
 
@@ -204,7 +273,7 @@ For example, `batch-42.json` can use the prepared job above. Substitute the actu
       "name": "worker",
       "image": "REGISTRY/duckdb-query-checkpoint@sha256:IMAGE_DIGEST",
       "args": ["run-ducklake", "/checkpoint/batch-42", "/checkpoint/warehouse.duckdb", "facts",
-               "--snapshot", "42", "--every", "4"],
+               "--snapshot", "42"],
       "resources": {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
       "volumeMounts": [{"name": "jobs", "mountPath": "/checkpoint"}]
     }],
@@ -218,11 +287,11 @@ python3 tools/query_checkpoint/kubernetes_job.py batch-42.json \
     --context "$STAGING_CONTEXT" --namespace "$JOB_NAMESPACE" --stable-pool "$ON_DEMAND_POOL"
 ```
 
-The runner verifies a receipt binding the final state checksum, size and SHA-256 of `result.tsv`. A retry regenerates a missing, truncated or altered result from committed state and publishes it by sync and atomic rename. Reading a valid completed result through the runner costs one result-file hash pass. External consumers still need a delivery acknowledgement or deduplication. Keep the original image for unfinished jobs created by an older native worker. Each job pins the executable hash. Managed preparation uses a job-specific scratch directory on the PVC. After a hard kill the next attempt reclaims its abandoned private copies under the job lock.
+The runner verifies the size and SHA-256 of `result.tsv` against a receipt tied to the job’s last checkpoint checksum. A retry can reuse a verified result file. If the file is missing or corrupt, the runner regenerates it from the last checkpoint and pinned input, then publishes it with sync and atomic rename. Reading a valid completed result through the runner costs one result-file hash pass. External consumers still need a delivery acknowledgement or deduplication. Keep the original image for unfinished jobs created by an older native worker. Each job pins the executable hash. Managed preparation uses a job-specific scratch directory on the PVC. After a hard kill the next attempt reclaims its abandoned private copies under the job lock.
 
 ### Interruption tests
 
-Run the controller suite with the built image and a host Python containing stock DuckDB 2.0.1. It creates a disposable kind cluster, runs each original and replacement as attempts of the same Kubernetes Job, and compares all types and rows against a stock DuckDB query. The cases interrupt catalog pinning, a row group, a graceful pause, the final SQLite commit and result publication. A separate case exercises the Kubernetes eviction API. A fallback case drives repeated interruptions until a second Job runs on a node labelled for on-demand capacity. The node-loss case kills the disposable kind worker node and removes its Kubernetes Node object to model the cloud controller. All kind nodes mount the same host directory.
+Run the controller suite with the built image and a host Python containing stock DuckDB 2.0.1. It creates a disposable kind cluster, runs each original and replacement as attempts of the same Kubernetes Job, and compares all types and rows against a stock DuckDB query. The cases interrupt catalog pinning, a row group, a graceful pause, the completion receipt commit and result-file publication. A separate case exercises the Kubernetes eviction API. A fallback case drives repeated interruptions until a second Job runs on a node labelled for on-demand capacity. The node-loss case kills the disposable kind worker node and removes its Kubernetes Node object to model the cloud controller. All kind nodes mount the same host directory.
 
 ```sh
 python3 tools/query_checkpoint/test_controller.py --image duckdb-query-checkpoint:proof
@@ -262,7 +331,7 @@ The preceding build recorded 23 Linux ARM64 worker attempts with 1 vCPU, 1 GiB a
 | Local volume capped at 2 MiB/s per worker | 2 | 2 | Both exceeded the 120 s deadline | SIGKILL at the deadline, recovery from cursors 12 and 16 |
 | Private ext4 volume with 64 KiB free | 3 | 6 | All six pause saves hit ENOSPC | After space was freed, all six returned the exact result |
 
-In the early-write case, each worker received SIGTERM with 1.70 MiB in its new rollback journal. It finished that periodic save, processed the next group and made a second durable save for the pause. At 4,194,304 keys this took 84.35 seconds from signal to durable pause. With the 2 MiB/s cap, process exit was observed about 131 seconds after SIGTERM. The harness sent SIGKILL at its 120-second cutoff. A full-save deadline and a correct recovery are separate properties. Keep periodic checkpoints on storage that survives node loss and budget for replay from the last successful one. These samples describe the tested query and devices. EKS, EBS CSI and Karpenter timing require a staging measurement.
+In the early-write case, each worker received SIGTERM with 1.70 MiB in its new rollback journal. It finished that periodic save, processed the next group and made a second durable save for the pause. At 4,194,304 keys this took 84.35 seconds from signal to durable pause. With the 2 MiB/s cap, process exit was observed about 131 seconds after SIGTERM. The harness sent SIGKILL at its 120-second cutoff. A full-save deadline and a correct recovery are separate properties. Recovery uses the last checkpoint on surviving storage, or replays from the beginning if the job has never saved. These samples describe the tested query and devices. EKS, EBS CSI and Karpenter timing require a staging measurement.
 
 ### Recovery after the fixes
 

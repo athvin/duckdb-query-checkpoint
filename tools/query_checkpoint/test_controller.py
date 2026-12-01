@@ -143,7 +143,7 @@ def suite(args, kube, directory, kind_cluster=None):
             "import json,sys;sys.path.insert(0,'/opt/query_checkpoint');import checkpoint as cp;"
             "from pathlib import Path;from subprocess import run,check_output;"
             "token=check_output([sys.executable,cp.__file__,'identify-ducklake',*sys.argv[2:]],text=True).strip();"
-            "run([sys.executable,cp.__file__,'run-ducklake',*sys.argv[1:],'--submission-sha256',token],check=True);"
+            "run([sys.executable,cp.__file__,'run-ducklake',*sys.argv[1:],'--every','4','--submission-sha256',token],check=True);"
             "print(json.dumps(dict(cp.status(cp.connect(Path(sys.argv[1]))),token=token)))"
         )
         create(
@@ -167,7 +167,8 @@ def suite(args, kube, directory, kind_cluster=None):
         k("wait", "--for=condition=complete", "job/baseline", "--timeout=300s", timeout=310)
         complete = json.loads(k("logs", "job/baseline"))
         assert complete["status"] == "complete" and complete["snapshot"] == snapshot
-        final_cursor = (complete["next_file"] << 32) + complete["next_row_group"]
+        final_cursor = complete["completed_cursor"]
+        last_checkpoint = (complete["next_file"] << 32) + complete["next_row_group"]
         for case in args.cases:
             location = MOUNT + "/" + case
             spec = {
@@ -303,7 +304,7 @@ def suite(args, kube, directory, kind_cluster=None):
             if case in ("mid", "term", "evict", "spot", "consolidation", "abrupt", "kind-node-loss"):
                 assert "checkpoint 4\n" in original_trace and "STOP mid_group 6" in original_trace
             elif case == "final":
-                assert f"STOP final_commit {final_cursor}" in original_trace
+                assert f"STOP output_commit {final_cursor}" in original_trace
             start = time.time()
             node_finished_utc = None
             if case == "term":
@@ -381,7 +382,7 @@ def suite(args, kube, directory, kind_cluster=None):
                 "mid": 4,
                 "term": 7,
                 "evict": 7,
-                "final": final_cursor,
+                "final": last_checkpoint,
                 "spot": 7,
                 "consolidation": 7,
                 "abrupt": 4,

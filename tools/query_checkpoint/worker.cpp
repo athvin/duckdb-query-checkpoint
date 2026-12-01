@@ -1,4 +1,5 @@
 #include "query_checkpoint.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <sys/resource.h>
 #include <iostream>
+#include <map>
 
 using namespace duckdb;
 using namespace duckdb::query_checkpoint;
@@ -208,6 +210,10 @@ int main(int argc, char **argv) {
 		if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
 			throw std::runtime_error("checkpoint jobs require a single SELECT");
 		}
+		if (auto profile = std::getenv("DUCKDB_CP_PROFILE")) {
+			Checked(con.Query("SET enable_profiling='json'"));
+			Checked(con.Query("SET profiling_output=" + Value(profile).ToSQLString()));
+		}
 		const auto start = std::chrono::steady_clock::now();
 		auto result = argc == 2 ? Execute(con, store)
 		                        : (store.lake_catalog.empty() ? con.Query(store.query, Value(store.path))
@@ -232,19 +238,40 @@ int main(int argc, char **argv) {
 			throw std::runtime_error(result->GetError());
 		}
 		if (argc == 2 && !store.complete) {
-			throw std::runtime_error("query finished without publishing checkpoint result");
+			throw std::runtime_error("query finished before reaching the end of its input");
+		}
+		const bool publish_output = argc == 2;
+		if (publish_output && terminate_requested) {
+			PauseOutput(*result, store);
+			return 0;
 		}
 		for (idx_t col = 0; col < result->ColumnCount(); col++) {
 			std::cout << (col ? "\t" : "") << result->GetTypes()[col].ToString();
 		}
 		std::cout << '\n';
-		while (auto chunk = result->Fetch()) {
-			for (idx_t row = 0; row < chunk->size(); row++) {
-				for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
-					std::cout << (col ? "\t" : "") << chunk->GetValue(col, row).ToString();
+		idx_t emitted = 0;
+		for (auto &chunk : result->Collection().Chunks()) {
+			if (publish_output && terminate_requested) {
+				break;
+			}
+			for (idx_t row = 0; row < chunk.size(); row++) {
+				for (idx_t col = 0; col < chunk.ColumnCount(); col++) {
+					std::cout << (col ? "\t" : "") << chunk.GetValue(col, row).ToString();
 				}
 				std::cout << '\n';
 			}
+			emitted += chunk.size();
+			Boundary("output_rows", emitted);
+		}
+		if (publish_output && terminate_requested && emitted < result->RowCount()) {
+			PauseOutput(*result, store);
+			return 75; // A consumer must discard the partial output.
+		}
+		if (!std::cout.flush()) {
+			throw IOException("failed to write query output");
+		}
+		if (publish_output) {
+			store.RecordOutputCompletion();
 		}
 		return 0;
 	} catch (const std::exception &e) {
