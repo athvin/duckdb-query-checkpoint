@@ -206,6 +206,22 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.status()["generation"], 0)
         self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(self.total)))
 
+    def test_colliding_group_keys_survive_replacement(self):
+        self.stock.execute(
+            f"""COPY (SELECT CASE i%12 WHEN 0 THEN NULL WHEN 1 THEN -65536
+                        WHEN 2 THEN 9223372036854775807 WHEN 3 THEN -1
+                        ELSE ((i%12)-4)*65537 END::BIGINT AS k,
+                        CASE WHEN i%12=5 THEN NULL ELSE i END AS v FROM range({G * 5}) t(i))
+                        TO ? (FORMAT parquet, ROW_GROUP_SIZE {G})""",
+            [str(self.source)],
+        )
+        self.create(every=2)
+        proc, _, _ = self.stopped("mid_group:3")
+        self.kill(proc)
+        self.assertEqual(self.status()["next_row_group"], 2)
+        self.assertEqual(metrics(self.run_attempt(), "decoded"), [2, 3, 4])
+        self.assertEqual(metrics(self.run_attempt(), "decoded"), [4])
+
     def test_rollback_interrupted_checkpoint_write(self):
         self.fixture()
         proc, _, _ = self.stopped("write:6")
@@ -233,17 +249,18 @@ class Recovery(unittest.TestCase):
         self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(48, self.total)))
 
     def test_final_atomic_and_idempotent(self):
-        self.fixture()
-        proc, _, _ = self.stopped(f"final_write:{self.total}")
+        self.fixture(every=0)
+        proc, _, _ = self.stopped(f"output_write:{self.total}")
         self.kill(proc)
         self.assertEqual(self.status()["status"], "running")
-        proc, trace, _ = self.stopped(f"final_commit:{self.total}")
-        self.assertEqual(metrics(trace.read_text(), "decoded"), list(range(9, self.total)))
+        proc, trace, _ = self.stopped(f"output_commit:{self.total}")
+        self.assertEqual(metrics(trace.read_text(), "decoded"), list(range(self.total)))
         self.kill(proc)
         published = self.status()
         self.assertEqual(published["status"], "complete")
+        self.assertEqual((published["generation"], published["state_bytes"]), (0, 0))
         for _ in range(2):
-            self.assertEqual(metrics(self.run_attempt(), "decoded"), [])
+            self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(self.total)))
             self.assertEqual(self.status(), published)
 
     def test_pause_ack_and_replace_at_exact_boundary(self):
@@ -261,14 +278,14 @@ class Recovery(unittest.TestCase):
         self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(4, self.total)))
 
     def test_checkpoint_request_continues_and_term_pauses(self):
-        self.fixture(every=0)
+        self.fixture(every=100)
         proc, trace, out = self.stopped("mid_group:2")
         control = self.control(pause=False)
         proc.send_signal(signal.SIGCONT)
         self.assertEqual(proc.wait(timeout=10), 0, trace.read_text())
         self.assertEqual(control.communicate(timeout=10)[1], "")
         self.assertEqual(control.returncode, 0)
-        self.assertEqual(metrics(trace.read_text(), "checkpoint"), [3, self.total])
+        self.assertEqual(metrics(trace.read_text(), "checkpoint"), [3])
         self.verify_rows(out.read_text())
         self.job = self.root / "term"
         self.create(every=0)
@@ -283,7 +300,7 @@ class Recovery(unittest.TestCase):
         self.fixture()
         job = self.root / "command job"
         result = subprocess.run(
-            self.argv("start")[:-1] + [str(job), str(self.source), "--every", "2"],
+            self.argv("start")[:-1] + [str(job), str(self.source)],
             cwd=self.scratch(),
             env={**os.environ, "DUCKDB_CP_TRACE": "1"},
             capture_output=True,
@@ -292,13 +309,48 @@ class Recovery(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.verify_rows(result.stdout)
+        self.assertGreater(self.total, 8)
+        self.assertEqual(metrics(result.stderr, "checkpoint"), [])
         moved = self.root / "another-mount"
         job.rename(moved)
         self.job = moved
         self.source.unlink()
-        self.assertEqual(metrics(self.run_attempt(), "decoded"), [])
+        self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(self.total)))
         status = subprocess.check_output(self.argv("status"), text=True)
         self.assertIn('"status": "complete"', status)
+
+    def test_shutdown_during_output_saves_the_finished_groups(self):
+        self.fixture(rows=G * 5, keys=G * 3, every=0)
+        proc, trace, _ = self.stopped("output_rows:2048")
+        self.assertEqual(self.status()["generation"], 0)
+        proc.terminate()
+        proc.send_signal(signal.SIGCONT)
+        self.assertEqual(proc.wait(15), 75, trace.read_text())
+        saved = self.status()
+        self.assertEqual(
+            (saved["status"], saved["generation"], saved["next_row_group"]), ("paused", 1, self.total)
+        )
+        resumed = self.run_attempt()
+        self.assertEqual(metrics(resumed, "decoded"), [])
+        self.assertEqual(metrics(resumed, "checkpoint"), [])
+        self.assertEqual(self.status()["generation"], 1)
+
+    def test_legacy_completed_snapshot_does_not_get_checkpointed_again(self):
+        self.fixture(rows=1)
+        # The old payload for (NULL, count 1, sum NULL) is one 33-byte record.
+        payload = bytes(9) + (1).to_bytes(8, "little") + bytes(16)
+        with contextlib.closing(cp.connect(self.job)) as db, db:
+            identity = db.execute("SELECT identity FROM job").fetchone()[0]
+            checksum = cp.digest(f"{identity}\n1/{self.total}/1\n".encode() + payload)
+            db.execute("DROP TABLE query_completion")
+            db.execute(
+                "UPDATE progress SET generation=1,cursor=?,status='complete',payload=?,checksum=?",
+                (self.total, payload, checksum),
+            )
+        trace = self.run_attempt()
+        self.assertEqual(metrics(trace, "decoded"), [])
+        self.assertEqual(metrics(trace, "checkpoint"), [])
+        self.assertEqual(self.status()["generation"], 1)
 
     def test_ack_is_durable_if_worker_dies_before_returning(self):
         self.fixture(every=0)
@@ -382,7 +434,8 @@ class Recovery(unittest.TestCase):
                 self.fixture(rows, keys, every=1)
                 self.run_attempt(native=True)
                 self.run_attempt()
-                self.assertEqual(metrics(self.run_attempt(), "decoded"), [])
+                cursor = self.status()["next_row_group"]
+                self.assertEqual(metrics(self.run_attempt(), "decoded"), list(range(cursor, self.total)))
 
     def test_input_and_manifest_mismatch(self):
         self.fixture()

@@ -23,12 +23,14 @@ WORKER = Path(
     or Path(__file__).resolve().parents[2] / "build/resume/query_checkpoint"
 )
 QUERY = "SELECT k, count(*), sum(v) FROM read_parquet(?) GROUP BY k"
+DEFAULT_CADENCE = 0
 SCHEMA = """
 CREATE TABLE job(id INTEGER PRIMARY KEY CHECK(id=1), input_hash TEXT NOT NULL,
  bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, sql TEXT NOT NULL,
  identity TEXT NOT NULL, cadence INTEGER NOT NULL CHECK(cadence>=0), build TEXT NOT NULL);
 CREATE TABLE progress(id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL,
  cursor INTEGER NOT NULL, status TEXT NOT NULL, payload BLOB NOT NULL, checksum TEXT NOT NULL);
+CREATE TABLE query_completion(id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL, checksum TEXT NOT NULL);
 CREATE TABLE attempts(id INTEGER PRIMARY KEY, cursor INTEGER, repeats INTEGER NOT NULL, paused INTEGER NOT NULL);
 INSERT INTO attempts VALUES(1,NULL,0,0);
 CREATE VIEW checkpoint_progress AS
@@ -93,7 +95,9 @@ def preparation_workspace(job):
         shutil.rmtree(work)
 
 
-def create(job, source, worker, cadence=8, query=QUERY, *, lake=None, submission=None, scratch=None):
+def create(
+    job, source, worker, cadence=DEFAULT_CADENCE, query=QUERY, *, lake=None, submission=None, scratch=None
+):
     if cadence < 0:
         raise ValueError("cadence must be zero or greater")
     with worker.open("rb") as binary:
@@ -137,7 +141,10 @@ def create(job, source, worker, cadence=8, query=QUERY, *, lake=None, submission
             checksum = digest(f"{identity}\n0/0/0\n".encode())
             db.execute("INSERT INTO progress VALUES(1,0,0,'running',?,?)", (b"", checksum))
         with closing(sqlite3.connect(stage / "control.sqlite")) as queue, queue:
-            queue.execute("CREATE TABLE pending(id INTEGER PRIMARY KEY AUTOINCREMENT,pause INTEGER NOT NULL)")
+            pause_check = " CHECK(pause=1)" if cadence == 0 else ""
+            queue.execute(
+                f"CREATE TABLE pending(id INTEGER PRIMARY KEY AUTOINCREMENT,pause INTEGER NOT NULL{pause_check})"
+            )
         sync_dir(stage)
         stage.rename(job)
         sync_dir(job.parent)
@@ -165,7 +172,7 @@ def create_lake(
     schema,
     table,
     worker,
-    cadence=8,
+    cadence=DEFAULT_CADENCE,
     snapshot=None,
     *,
     origin=None,
@@ -271,16 +278,18 @@ def admit_query(sql, lake, schema, table):
 
 
 def prepare_ducklake(
-    connection, job, table, *, sql, lake="lake", schema="main", snapshot=None, worker=WORKER, cadence=8
+    connection, job, table, *, sql, lake="lake", schema="main", snapshot=None, worker=WORKER, cadence=None
 ):
     """Submit from the warehouse process that owns the writable catalog. Returns a pinned snapshot ID."""
     admit_query(sql, lake, schema, table)
-    if cadence < 0:
+    if cadence is not None and cadence < 0:
         raise ValueError("cadence must be zero or greater")
     job = Path(job).resolve()
     intent_path = job.parent / f".{job.name}.submission.json"
     with runner_lock(job), preparation_workspace(job) as scratch, closing(connection.cursor()) as con:
         intent = json.loads(intent_path.read_text()) if intent_path.is_file() else None
+        if cadence is None:
+            cadence = intent["cadence"] if intent else DEFAULT_CADENCE
         if snapshot is None and intent:
             snapshot = intent["version"]
         with tempfile.TemporaryDirectory(dir=scratch, prefix=f".{job.name}.export-") as tmp:
@@ -384,8 +393,19 @@ def connect(job):
 def status(db):
     view = db.execute("SELECT 1 FROM sqlite_master WHERE name='checkpoint_progress'").fetchone()
     relation = "checkpoint_progress" if view else "progress"
-    row = db.execute(f"SELECT generation,cursor,status,length(payload) FROM {relation} WHERE id=1").fetchone()
-    result = dict(zip(("generation", "next_row_group", "status", "state_bytes"), row, strict=True))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='query_completion'").fetchone():
+        row = db.execute(
+            f"SELECT p.generation,p.cursor,CASE WHEN c.id IS NULL THEN p.status ELSE 'complete' END,"
+            f"length(p.payload),c.cursor FROM {relation} p LEFT JOIN query_completion c "
+            "ON c.id=p.id AND c.checksum=p.checksum WHERE p.id=1"
+        ).fetchone()
+    else:
+        row = db.execute(
+            f"SELECT generation,cursor,status,length(payload),NULL FROM {relation} WHERE id=1"
+        ).fetchone()
+    result = dict(zip(("generation", "next_row_group", "status", "state_bytes"), row[:4], strict=True))
+    if row[4] is not None:
+        result["completed_cursor"] = row[4]
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='lake_source'").fetchone():
         result["next_file"], result["next_row_group"] = divmod(row[1], 1 << 32)
         result["snapshot"] = db.execute("SELECT version FROM lake_source").fetchone()[0]
@@ -406,9 +426,16 @@ def request(job, pause, timeout):
                     # Enqueue before touching the potentially locked checkpoint database.
                     uri = (job / "control.sqlite").resolve().as_uri() + "?mode=rw"
                     with closing(sqlite3.connect(uri, uri=True, timeout=0)) as queue, queue:
-                        inserted = queue.execute(
-                            "INSERT INTO pending(pause) VALUES(?)", (int(pause),)
-                        ).lastrowid
+                        try:
+                            inserted = queue.execute(
+                                "INSERT INTO pending(pause) VALUES(?)", (int(pause),)
+                            ).lastrowid
+                        except sqlite3.IntegrityError as error:
+                            if not pause and error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK:
+                                raise ValueError(
+                                    "this job checkpoints on shutdown; use checkpoint --pause"
+                                ) from error
+                            raise
                     token = inserted
                 if token is None:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='control_ack'").fetchone():
@@ -524,7 +551,7 @@ def run_lake(job, args, worker):
                     "--schema",
                     args.schema,
                     "--every",
-                    str(args.every),
+                    str(DEFAULT_CADENCE if args.every is None else args.every),
                     "--snapshot",
                     str(args.snapshot),
                     "--submission-sha256",
@@ -547,7 +574,9 @@ def run_lake(job, args, worker):
             source = db.execute(
                 "SELECT catalog,schema_name,table_name,version,cadence FROM lake_source CROSS JOIN job"
             ).fetchone()
-            if source != (str(catalog), args.schema, args.table, args.snapshot, args.every):
+            if not source or source[:4] != (str(catalog), args.schema, args.table, args.snapshot):
+                raise ValueError("existing job belongs to a different DuckLake submission")
+            if args.every is not None and source[4] != args.every:
                 raise ValueError("existing job belongs to a different DuckLake submission")
             if args.submission_sha256 is not None:
                 row = db.execute("SELECT sha256 FROM submission").fetchone()
@@ -558,10 +587,11 @@ def run_lake(job, args, worker):
                 "CREATE TABLE IF NOT EXISTS result_receipt(id INTEGER PRIMARY KEY CHECK(id=1), state_checksum TEXT, size INTEGER, sha256 TEXT)"
             )
             receipt = db.execute(
-                "SELECT size, sha256 FROM result_receipt JOIN progress USING(id) WHERE progress.status='complete' AND state_checksum=progress.checksum"
+                "SELECT size, sha256 FROM result_receipt JOIN progress USING(id) WHERE state_checksum=progress.checksum"
             ).fetchone()
             if (
                 receipt
+                and status(db)["status"] == "complete"
                 and result.is_file()
                 and result.stat().st_size == receipt[0]
                 and file_digest(result) == receipt[1]
@@ -619,7 +649,7 @@ def run_lake(job, args, worker):
                 os.fsync(output.fileno())
             with db:
                 db.execute(
-                    "INSERT OR REPLACE INTO result_receipt SELECT 1, checksum, ?, ? FROM progress WHERE id=1 AND status='complete'",
+                    "INSERT OR REPLACE INTO result_receipt SELECT 1, checksum, ?, ? FROM progress WHERE id=1",
                     (pending.stat().st_size, checksum.hexdigest()),
                 )
             pending.replace(result)
@@ -634,9 +664,8 @@ def main():
     start = commands.add_parser("start", help="ingest an immutable copy and run the query in this process")
     start.add_argument("job", type=Path)
     start.add_argument("input", type=Path)
-    start.add_argument(
-        "--every", type=int, default=8, help="periodic interval in row groups, 0 for events only"
-    )
+    every_help = "periodic checkpoint interval in row groups (default for new jobs: 0, disabled)"
+    start.add_argument("--every", type=int, default=DEFAULT_CADENCE, help=every_help)
     for name, description in (
         (
             "identify-ducklake",
@@ -669,7 +698,9 @@ def main():
             lake.add_argument("--sql", help="warehouse SQL to admit to this resumable operator")
         lake.add_argument("--schema", default="main")
         lake.add_argument("--snapshot", type=int, required=name != "start-ducklake")
-        lake.add_argument("--every", type=int, default=8)
+        lake.add_argument(
+            "--every", type=int, default=None if name == "run-ducklake" else DEFAULT_CADENCE, help=every_help
+        )
     admission = commands.add_parser(
         "admit-ducklake", help="check whether the supplied warehouse SQL has a resumable shape"
     )

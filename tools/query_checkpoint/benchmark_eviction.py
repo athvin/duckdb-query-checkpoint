@@ -54,6 +54,7 @@ def pause(worker, job, keys):
                     "restore_us",
                     "restored",
                     "query_us",
+                    "native_interval_us",
                 }:
                     raise RuntimeError(line.strip())
             rc = proc.wait()

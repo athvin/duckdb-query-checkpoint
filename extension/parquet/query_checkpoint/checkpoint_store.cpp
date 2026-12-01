@@ -147,6 +147,8 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 			throw std::runtime_error("cannot open job state");
 		}
 		sqlite3_busy_timeout(db, 10000);
+		Statement completion_table(db, "SELECT 1 FROM sqlite_master WHERE name='query_completion'");
+		has_output_table = completion_table.Row();
 		Statement has_control(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_ack'");
 		if (has_control.Row()) {
 			if (sqlite3_open_v2((dir + "/control.sqlite").c_str(), &control, SQLITE_OPEN_READONLY, nullptr) !=
@@ -238,11 +240,8 @@ Store::~Store() {
 }
 
 // Each record contains flags, signed key, count, and low/high words of the HUGEINT (little endian).
-static void Word(string &out, uint64_t n) {
-	for (int i = 0; i < 8; i++) {
-		out.push_back(static_cast<char>(n & 255));
-		n >>= 8;
-	}
+static void WriteWord(char *out, uint64_t word) {
+	duckdb::Store<uint64_t>(BSwapIfBE(word), data_ptr_cast(out));
 }
 
 static uint64_t ReadWord(const unsigned char *p) {
@@ -265,14 +264,12 @@ static string Seal(const string &identity, idx_t generation, idx_t next, bool co
 
 void Store::BindLayout(const string &layout) {
 	auto seal = Digest(identity + "/layout/" + layout);
-	Statement init(
-	    db, "UPDATE lake_source SET layout=? WHERE layout IS NULL AND (SELECT generation FROM progress WHERE id=1)=0");
-	init.Check(sqlite3_bind_text(init.stmt, 1, seal.c_str(), -1, SQLITE_TRANSIENT));
-	init.Row();
-	Statement existing(db, "SELECT layout FROM lake_source");
-	if (!existing.Row() || existing.Text(0) != seal) {
+	Statement existing(db, "SELECT layout,generation FROM lake_source CROSS JOIN progress WHERE progress.id=1");
+	if (!existing.Row() || (!layout_checksum.empty() && seal != layout_checksum) ||
+	    (sqlite3_column_type(existing.stmt, 0) == SQLITE_NULL ? existing.Number(1) != 0 : existing.Text(0) != seal)) {
 		throw std::runtime_error("pinned DuckLake file layout changed");
 	}
+	layout_checksum = std::move(seal);
 }
 
 void Store::Restore(Groups &groups, idx_t total) {
@@ -296,6 +293,7 @@ void Store::Restore(Groups &groups, idx_t total) {
 		    Seal(identity, generation, next, complete, p, len) != s.Text(4)) {
 			throw std::runtime_error("invalid checkpoint cursor, state or checksum");
 		}
+		groups.reserve(len / 33);
 		for (size_t pos = 0; pos < len; pos += 33) {
 			const auto row = p + pos;
 			Aggregate agg;
@@ -303,13 +301,29 @@ void Store::Restore(Groups &groups, idx_t total) {
 			agg.count = static_cast<int64_t>(ReadWord(row + 9));
 			agg.sum = hugeint_t(static_cast<int64_t>(ReadWord(row + 25)), ReadWord(row + 17));
 			auto key = std::make_pair(bool(row[0] & 1), static_cast<int64_t>(ReadWord(row + 1)));
-			if (row[0] > 3 || agg.count <= 0 || (!key.first && key.second) || (!agg.has_sum && agg.sum != 0) ||
-			    !groups.emplace(key, agg).second) {
+			if (row[0] > 3 || agg.count <= 0 || (!key.first && key.second) || (!agg.has_sum && agg.sum != 0)) {
+				throw std::runtime_error("invalid checkpoint aggregate");
+			}
+			groups.emplace_back(key, agg);
+		}
+		if (!std::is_sorted(groups.begin(), groups.end(), KeyLess)) {
+			std::sort(groups.begin(), groups.end(), KeyLess);
+		}
+		for (idx_t i = 1; i < groups.size(); ++i) {
+			if (groups[i - 1].first == groups[i].first) {
 				throw std::runtime_error("invalid checkpoint aggregate");
 			}
 		}
 	}
-	if (control && !complete && cadence) {
+	bool regenerating_output = false;
+	if (has_output_table) {
+		Statement prior(db, "SELECT 1 FROM query_completion WHERE id=1");
+		regenerating_output = prior.Row();
+	}
+	if (regenerating_output) {
+		Exec(db, "DELETE FROM query_completion WHERE id=1");
+	}
+	if (control && !complete && cadence && !regenerating_output) {
 		Statement attempt(db, "UPDATE attempts SET repeats=CASE WHEN cursor=? AND ? THEN repeats+1 ELSE 0 END, "
 		                      "cursor=? WHERE id=1 RETURNING repeats");
 		attempt.Check(sqlite3_bind_int64(attempt.stmt, 1, next));
@@ -367,50 +381,54 @@ bool Store::Requested() {
 	return s.Row();
 }
 
-void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
+void Store::Publish(const Groups &groups, idx_t cursor) {
 	const auto start = std::chrono::steady_clock::now();
 	string bytes;
 	bytes.reserve(groups.size() * 33);
 	for (const auto &row : groups) {
 		const auto &agg = row.second;
-		bytes.push_back((row.first.first ? 1 : 0) | (agg.has_sum ? 2 : 0));
-		Word(bytes, row.first.second);
-		Word(bytes, agg.count);
-		Word(bytes, agg.sum.lower);
-		Word(bytes, agg.sum.upper);
+		char record[33];
+		record[0] = (row.first.first ? 1 : 0) | (agg.has_sum ? 2 : 0);
+		WriteWord(record + 1, row.first.second);
+		WriteWord(record + 9, agg.count);
+		WriteWord(record + 17, agg.sum.lower);
+		WriteWord(record + 25, agg.sum.upper);
+		bytes.append(record, sizeof(record));
 	}
 	auto gen = generation + 1;
-	auto checksum = Seal(identity, gen, cursor, final, bytes.data(), bytes.size());
+	auto checksum = Seal(identity, gen, cursor, false, bytes.data(), bytes.size());
 	Exec(db, "BEGIN IMMEDIATE");
 	try {
+		if (!layout_checksum.empty() && generation == 0) {
+			// Publish the file order and its first recoverable cursor atomically.
+			Statement layout(db, "UPDATE lake_source SET layout=? WHERE layout IS NULL");
+			layout.Check(sqlite3_bind_text(layout.stmt, 1, layout_checksum.c_str(), -1, SQLITE_TRANSIENT));
+			layout.Row();
+		}
 		Statement request(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL AND pause=1 LIMIT 1");
-		bool pause = request.Row() || terminate_requested;
+		bool pause = request.Row() || terminate_requested || !cadence;
 		auto through = SampleControl(pause);
 		Statement write(db, "UPDATE progress SET generation=?,cursor=?,status=?,payload=?,checksum=? WHERE id=1");
 		write.Check(sqlite3_bind_int64(write.stmt, 1, gen));
 		write.Check(sqlite3_bind_int64(write.stmt, 2, cursor));
-		write.Check(sqlite3_bind_text(write.stmt, 3,
-		                              final                 ? "complete"
-		                              : (pause && !control) ? "paused"
-		                                                    : "running",
-		                              -1, SQLITE_STATIC));
+		write.Check(sqlite3_bind_text(write.stmt, 3, (pause && !control) ? "paused" : "running", -1, SQLITE_STATIC));
 		write.Check(sqlite3_bind_blob64(write.stmt, 4, bytes.empty() ? "" : bytes.data(), bytes.size(), SQLITE_STATIC));
 		write.Check(sqlite3_bind_text(write.stmt, 5, checksum.c_str(), -1, SQLITE_STATIC));
 		write.Row();
-		if (control && pause && !final) {
+		if (control && pause) {
 			Exec(db, "UPDATE attempts SET paused=1 WHERE id=1");
 		}
 		Exec(
 		    db,
 		    "UPDATE requests SET acknowledged=(SELECT generation FROM progress WHERE id=1) WHERE acknowledged IS NULL");
-		Boundary(final ? "final_write" : "write", cursor, db);
+		Boundary("write", cursor, db);
 		Acknowledge(through, gen);
 		Exec(db, "COMMIT");
 		acknowledged = through;
 		generation = gen;
 		next = cursor;
-		complete = final;
-		paused = pause && !final;
+		complete = false;
+		paused = pause;
 	} catch (...) {
 		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
 		throw;
@@ -419,9 +437,9 @@ void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
 	Trace("snapshot_bytes", bytes.size());
 	Trace("checkpoint_us",
 	      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
-	Boundary(final ? "final_commit" : "committed", cursor);
+	Boundary("committed", cursor);
 	// A notice during fsync can use the checkpoint just committed. No input has advanced.
-	if (!complete && !paused) {
+	if (!paused) {
 		bool pause = terminate_requested;
 		auto through = SampleControl(pause);
 		if (pause || through > acknowledged) {
@@ -444,6 +462,27 @@ void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
 	if (paused) {
 		Trace("pause_durable", cursor);
 	}
+}
+
+void Store::RecordOutputCompletion() {
+	// This receipt records successful output delivery separately from recoverable query state.
+	Exec(db, "BEGIN IMMEDIATE");
+	try {
+		if (!has_output_table) {
+			// Older manifests may already have a completed snapshot and lack the output receipt table.
+			Exec(db, "CREATE TABLE query_completion(id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL, "
+			         "checksum TEXT NOT NULL)");
+		}
+		Statement output(db, "INSERT OR REPLACE INTO query_completion SELECT 1,?,checksum FROM progress WHERE id=1");
+		output.Check(sqlite3_bind_int64(output.stmt, 1, output_cursor));
+		output.Row();
+		Boundary("output_write", output_cursor, db);
+		Exec(db, "COMMIT");
+	} catch (...) {
+		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		throw;
+	}
+	Boundary("output_commit", output_cursor);
 }
 } // namespace query_checkpoint
 } // namespace duckdb

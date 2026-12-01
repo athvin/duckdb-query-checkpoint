@@ -141,7 +141,7 @@ class DuckLakeRecovery(unittest.TestCase):
         self.assertEqual(numbers(self.resume(), "decoded"), [])
         self.assertEqual(self.rows, [])
 
-    def managed_command(self):
+    def managed_command(self, every=2):
         return [
             sys.executable,
             str(CTL),
@@ -153,13 +153,12 @@ class DuckLakeRecovery(unittest.TestCase):
             "facts",
             "--snapshot",
             str(self.snapshot),
-            "--every",
-            "2",
+            *(["--every", str(every)] if every is not None else []),
         ]
 
-    def managed(self, *extra, ok=True):
+    def managed(self, *extra, ok=True, every=2):
         result = subprocess.run(
-            [*self.managed_command(), *extra],
+            [*self.managed_command(every), *extra],
             capture_output=True,
             text=True,
             timeout=30,
@@ -171,7 +170,7 @@ class DuckLakeRecovery(unittest.TestCase):
         self.fixture()
         self.pin()
         self.catalog.rename(self.root / "offline")
-        self.managed()
+        self.managed(every=None)
         result = self.job / "result.tsv"
         header, *rows = result.read_text().splitlines()
         self.assertEqual((header, sorted(rows)), (self.header, self.rows))
@@ -262,7 +261,7 @@ class DuckLakeRecovery(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "pin interrupted"):
                     cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2)
             writer.execute(f"INSERT INTO {TABLE} VALUES (1,100)")
-            self.assertEqual(cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2), snapshot)
+            self.assertEqual(cp.prepare_ducklake(writer, self.job, "facts", sql=sql), snapshot)
             self.assertEqual(cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2), snapshot)
         self.catalog.rename(self.root / "replaced")
         self.fixture(files=1)
@@ -646,6 +645,51 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.assertEqual(self.status()["status"], "paused")
         self.assertEqual(numbers(self.resume(), "decoded")[0], 4)
 
+    def test_default_cadence_saves_first_progress_on_sigterm(self):
+        self.fixture(files=1, rows=4096 * 14)
+        with self.lake() as writer:
+            sql = QUERY.format(TABLE)
+            expected = sorted(
+                "\t".join("NULL" if v is None else str(v) for v in row)
+                for row in writer.execute(sql).fetchall()
+            )
+            self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=sql)
+        with self.stopped("mid_group:9") as proc:
+            self.assertEqual(self.status()["generation"], 0)
+            with self.assertRaisesRegex(ValueError, "use checkpoint --pause"):
+                cp.request(self.job, False, 0)
+            proc.terminate()
+            proc.send_signal(signal.SIGCONT)
+            self.assertEqual(proc.wait(20), 0)
+        state = self.status()
+        self.assertEqual((state["status"], state["generation"], state["next_row_group"]), ("paused", 1, 10))
+        self.managed(every=None)
+        self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), expected)
+        self.assertEqual(
+            (self.status()["generation"], self.status()["state_bytes"]), (1, state["state_bytes"])
+        )
+
+    def test_uninterrupted_managed_output_needs_no_checkpoint(self):
+        self.fixture(files=2)
+        with self.lake() as writer:
+            self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=QUERY.format(TABLE))
+        self.managed(every=None)
+        with closing(cp.connect(self.job)) as db:
+            self.assertEqual(
+                db.execute("SELECT generation,cursor,length(payload) FROM progress").fetchone(), (0, 0, 0)
+            )
+            self.assertIsNone(db.execute("SELECT layout FROM lake_source").fetchone()[0])
+            self.assertEqual(cp.status(db)["status"], "complete")
+        result = self.job / "result.tsv"
+        expected = result.read_bytes()
+        inode = result.stat().st_ino
+        self.managed(every=None)
+        self.assertEqual(result.stat().st_ino, inode)
+        result.unlink()
+        self.managed(every=None)
+        self.assertEqual(sorted(result.read_bytes().splitlines()), sorted(expected.splitlines()))
+        self.assertEqual(self.status()["generation"], 0)
+
     def test_explicit_pause_acknowledges_durable_generation(self):
         self.fixture()
         self.pin(every=0)
@@ -886,12 +930,15 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.fixture(files=2)
         self.pin()
         self.resume()
-        final = self.status()["next_file"] * FILE
+        final = self.status()["completed_cursor"]
         self.job = self.root / "interrupted"
         self.pin()
-        self.kill(f"final_commit:{final}")
-        self.assertEqual(self.status()["status"], "complete")
-        self.assertEqual(numbers(self.resume(), "decoded"), [])
+        self.kill(f"output_commit:{final}")
+        saved = self.status()
+        self.assertEqual(saved["status"], "complete")
+        self.assertEqual(
+            numbers(self.resume(), "restored"), [saved["next_file"] * FILE + saved["next_row_group"]]
+        )
 
     def test_two_jobs_interrupted_at_different_snapshots(self):
         self.fixture(files=2)
@@ -952,7 +999,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         status = json.loads(subprocess.check_output([*cli, "status", str(job)], text=True))
         self.assertEqual(status["snapshot"], self.snapshot)
         self.assertEqual(status["status"], "complete")
-        self.assertEqual(status["next_row_group"], 0)
+        self.assertGreater(status["completed_cursor"], 0)
 
     def test_randomized_snapshot_histories(self):
         self.fixture(files=1)
