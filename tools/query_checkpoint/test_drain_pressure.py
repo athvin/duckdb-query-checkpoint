@@ -101,7 +101,7 @@ def inside(source, keys, group_size, scenario, control, deadline):
             committed = None
             while proc.poll() is None:
                 lines = trace.read_text().splitlines()
-                if any(s.startswith("checkpoint ") and int(s.split()[1]) > target for s in lines):
+                if any(line.startswith("pause_durable ") for line in lines):
                     committed = committed or time.monotonic()
                 if time.monotonic() - start >= deadline:
                     proc.kill()
@@ -115,7 +115,9 @@ def inside(source, keys, group_size, scenario, control, deadline):
             lines = trace.read_text().splitlines()
             if scenario.startswith("full-") and proc.returncode and not killed:
                 assert "full" in trace.read_text().lower(), lines[-5:]
-                assert state["next_row_group"] in (groups, target), state
+                # If the in-flight save fit, 64 KiB is enough for a separate
+                # pause acknowledgement. Rewriting the aggregate here fills the disk.
+                assert state["next_row_group"] == groups, state
                 assert state["status"] == "running"
             elif scenario == "full-group":
                 raise AssertionError(f"expected the pause to hit ENOSPC: {state}")
@@ -123,7 +125,9 @@ def inside(source, keys, group_size, scenario, control, deadline):
                 assert state["next_row_group"] >= groups and state["status"] in ("running", "paused"), state
             else:
                 assert proc.returncode == 0 and state["status"] == "paused", (state, lines[-5:])
-                assert state["next_row_group"] == target + 1, state
+                assert state["next_row_group"] == (
+                    target if early or scenario.endswith("write") else target + 1
+                ), state
                 committed = committed or time.monotonic()
         finally:
             if proc.poll() is None:

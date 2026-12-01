@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
+import sqlite3
 
 import duckdb
 
@@ -231,6 +233,312 @@ class DuckLakeRecovery(unittest.TestCase):
             self.assertLess(time.monotonic(), end)
         self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), self.rows)
 
+    def test_writer_submits_while_attached_and_readable_after_cleanup(self):
+        self.fixture(files=2)
+        with self.lake() as writer:
+            writer.execute(f"DELETE FROM {TABLE} WHERE k=-25")
+            sql = "SELECT k,count(*),sum(v) FROM lake.main.facts GROUP BY k"
+            expected = writer.execute(sql).fetchall()
+            self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2)
+            writer.execute(f"INSERT INTO {TABLE} VALUES (99999,12)")
+            for data, deletion in writer.execute(
+                "SELECT data_file, delete_file FROM ducklake_list_files('lake','facts')"
+            ).fetchall():
+                for path in (data, deletion):
+                    if path:
+                        Path(path).unlink(missing_ok=True)
+            self.managed()
+        rows = (self.job / "result.tsv").read_text().splitlines()[1:]
+        self.assertEqual(
+            sorted(rows), sorted("\t".join("NULL" if v is None else str(v) for v in row) for row in expected)
+        )
+
+    def test_writer_retry_uses_original_snapshot_and_rejects_a_replaced_catalog(self):
+        self.fixture(files=1)
+        sql = QUERY.format(TABLE)
+        with self.lake() as writer:
+            snapshot = writer.execute("FROM ducklake_current_snapshot('lake')").fetchone()[0]
+            with unittest.mock.patch.object(cp, "create_lake", side_effect=OSError("pin interrupted")):
+                with self.assertRaisesRegex(OSError, "pin interrupted"):
+                    cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2)
+            writer.execute(f"INSERT INTO {TABLE} VALUES (1,100)")
+            self.assertEqual(cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2), snapshot)
+            self.assertEqual(cp.prepare_ducklake(writer, self.job, "facts", sql=sql, cadence=2), snapshot)
+        self.catalog.rename(self.root / "replaced")
+        self.fixture(files=1)
+        with self.lake() as other:
+            with self.assertRaisesRegex(ValueError, "different DuckLake submission"):
+                cp.prepare_ducklake(other, self.job, "facts", sql=sql, cadence=2)
+
+    def test_repeated_termination_during_worker_startup_reaches_stable_capacity(self):
+        self.fixture(files=1)
+        self.pin()
+        mark = self.root / "starting"
+        wrapper = self.root / "startup-worker"
+        wrapper.write_text(
+            f"#!{sys.executable}\nimport os,signal\nfrom pathlib import Path\n"
+            f"Path({str(mark)!r}).touch()\nos.kill(os.getpid(),signal.SIGSTOP)\n"
+        )
+        wrapper.chmod(0o755)
+        command = self.managed_command()
+        command[command.index("--worker") + 1] = str(wrapper)
+        for _ in range(3):
+            mark.unlink(missing_ok=True)
+            with subprocess.Popen([*command, "--pause-budget", "0"]) as proc:
+                end = time.monotonic() + 10
+                while not mark.exists():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=5), 75)
+        self.assertEqual(subprocess.run(self.managed_command(), capture_output=True).returncode, 78)
+        with unittest.mock.patch.dict(os.environ, {"CHECKPOINT_STABLE_CAPACITY": "1"}):
+            self.managed()
+        self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), self.rows)
+
+    def test_managed_grace_cutoff_resumes_from_prior_generation(self):
+        self.fixture(files=1)
+        self.pin()
+        trace = self.root / "stopped.log"
+        with trace.open("w") as log, subprocess.Popen(
+            [*self.managed_command(), "--pause-budget", "0.15"],
+            stderr=log,
+            start_new_session=True,
+            env={**os.environ, "DUCKDB_CP_STOP": "mid_group:3"},
+        ) as proc:
+            try:
+                end = time.monotonic() + 20
+                while "STOP mid_group 3" not in trace.read_text():
+                    self.assertIsNone(proc.poll(), trace.read_text())
+                    self.assertLess(time.monotonic(), end, trace.read_text())
+                    time.sleep(0.01)
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=5), 75, trace.read_text())
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertEqual(self.status()["next_row_group"], 2)
+        self.managed()
+        self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), self.rows)
+
+    def test_unsupported_warehouse_sql_rejected_before_submission(self):
+        self.fixture(files=0)
+        with self.lake() as writer:
+            for sql in (
+                "SELECT count(*) FROM lake.facts",
+                "SELECT k,count(*),sum(v) FROM lake.other GROUP BY k",
+                "SELECT k,count(*),sum(v) FROM lake.facts GROUP BY k ORDER BY k",
+            ):
+                with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, "unsupported resumable SQL"):
+                    cp.prepare_ducklake(writer, self.job, "facts", sql=sql)
+            writer.execute("CREATE TABLE lake.wrong(k VARCHAR,v BIGINT)")
+            with self.assertRaisesRegex(ValueError, "must be BIGINT"):
+                cp.prepare_ducklake(
+                    writer, self.job, "wrong", sql="SELECT k,count(*),sum(v) FROM lake.wrong GROUP BY k"
+                )
+        self.assertFalse(self.job.exists())
+
+    def test_cold_submission_binds_catalog_and_unread_file_bytes(self):
+        with self.lake() as con:
+            con.execute(f"CREATE TABLE {TABLE}(k BIGINT,v BIGINT)")
+            con.execute("CALL lake.set_option('data_inlining_row_limit',0,table_name=>'facts')")
+            for value in (10, 20):
+                con.execute(f"INSERT INTO {TABLE} SELECT 1,{value} FROM range(32768)")
+            files = sorted(
+                Path(row[0])
+                for row in con.execute("SELECT data_file FROM ducklake_list_files('lake','facts')").fetchall()
+            )
+            self.snapshot = con.execute("FROM ducklake_current_snapshot('lake')").fetchone()[0]
+        self.managed(ok=False)
+        token = subprocess.check_output(
+            [
+                sys.executable,
+                str(CTL),
+                "--worker",
+                str(WORKER),
+                "identify-ducklake",
+                str(self.catalog),
+                "facts",
+                "--snapshot",
+                str(self.snapshot),
+            ],
+            text=True,
+        ).strip()
+        original = files[1].read_bytes()
+        files[1].write_bytes(files[0].read_bytes())
+        self.assertEqual(len(original), files[1].stat().st_size)
+        self.assertIn("checksum mismatch", self.managed("--submission-sha256", token, ok=False).stderr)
+        self.assertFalse(self.job.exists())
+        files[1].write_bytes(original)
+        # Replace the entire warehouse at the same catalog path and reuse the snapshot number.
+        backup = self.root / "original.catalog"
+        self.catalog.rename(backup)
+        self.fixture(files=2)
+        self.assertIn("checksum mismatch", self.managed("--submission-sha256", token, ok=False).stderr)
+        backup.replace(self.catalog)
+        self.managed("--submission-sha256", token)
+        self.assertIn("1\t65536\t983040", (self.job / "result.tsv").read_text())
+        self.assertIn("fingerprint", self.managed("--submission-sha256", "0" * 64, ok=False).stderr)
+
+    def test_retry_reclaims_an_interrupted_submissions_private_copies(self):
+        self.fixture(files=1)
+        other = self.root / "unrelated"
+        other.write_text("keep")
+        interrupted = """import os,signal,sys
+from pathlib import Path
+import checkpoint as cp
+job=Path(sys.argv[1])
+with cp.runner_lock(job), cp.preparation_workspace(job) as work:
+    (work/'unfinished-input').write_bytes(bytes(65536))
+    os.kill(os.getpid(),signal.SIGKILL)
+"""
+        attempt = subprocess.run([sys.executable, "-c", interrupted, str(self.job)], cwd=CTL.parent)
+        self.assertEqual(attempt.returncode, -signal.SIGKILL)
+        stale = self.root / ".job.preparation" / "work" / "unfinished-input"
+        self.assertTrue(stale.is_file())
+        with self.lake() as writer:
+            self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=QUERY.format(TABLE), cadence=2)
+        self.assertFalse(stale.exists())
+        self.assertEqual(other.read_text(), "keep")
+        self.managed()
+
+    def test_managed_term_during_cold_pin_cancels_export_and_retries(self):
+        self.fixture(files=1)
+        with self.lake() as con:
+            self.snapshot = con.execute("FROM ducklake_current_snapshot('lake')").fetchone()[0]
+            expected = con.execute(QUERY.format(TABLE)).fetchall()
+        token = subprocess.check_output(
+            [
+                sys.executable,
+                str(CTL),
+                "identify-ducklake",
+                str(self.catalog),
+                "facts",
+                "--snapshot",
+                str(self.snapshot),
+            ],
+            text=True,
+        ).strip()
+        wrapper = self.root / "stopped-pin"
+        mark = self.root / "pin-entered"
+        wrapper.write_text(
+            f"#!{sys.executable}\nimport os,signal\nfrom pathlib import Path\n"
+            f"Path({str(mark)!r}).touch()\nos.kill(os.getpid(),signal.SIGSTOP)\n"
+        )
+        wrapper.chmod(0o755)
+        command = self.managed_command()
+        command[command.index("--worker") + 1] = str(wrapper)
+        with subprocess.Popen([*command, "--submission-sha256", token]) as proc:
+            try:
+                end = time.monotonic() + 12
+                while not mark.exists():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
+                proc.terminate()
+                self.assertEqual(proc.wait(5), 75)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertFalse(self.job.exists())
+        self.managed("--submission-sha256", token)
+        actual = (self.job / "result.tsv").read_text().splitlines()[1:]
+        self.assertEqual(
+            sorted(actual),
+            sorted("\t".join("NULL" if val is None else str(val) for val in row) for row in expected),
+        )
+        self.assertFalse((self.root / ".job.preparation" / "work").exists())
+
+    def test_missing_control_queue_is_reported(self):
+        self.fixture(files=0)
+        self.pin()
+        (self.job / "control.sqlite").unlink()
+        with self.assertRaisesRegex(ValueError, "control queue is missing"):
+            cp.request(self.job, True, 1)
+
+    def test_offline_fingerprint_requires_a_closed_clean_catalog(self):
+        self.fixture(files=1)
+        with self.lake() as con:
+            snapshot = con.execute("FROM ducklake_current_snapshot('lake')").fetchone()[0]
+            args = [
+                sys.executable,
+                str(CTL),
+                "identify-ducklake",
+                str(self.catalog),
+                "facts",
+                "--snapshot",
+                str(snapshot),
+            ]
+            busy = subprocess.run(args, capture_output=True, text=True)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn("writer", busy.stderr)
+        wal = Path(str(self.catalog) + ".wal.checkpoint")
+        wal.write_bytes(b"unfinished checkpoint")
+        unfinished = subprocess.run(args, capture_output=True, text=True)
+        self.assertNotEqual(unfinished.returncode, 0)
+        self.assertIn("WAL", unfinished.stderr)
+        wal.unlink()
+        self.assertEqual(len(subprocess.check_output(args, text=True).strip()), 64)
+
+    def test_same_size_private_file_corruption_is_rejected(self):
+        self.fixture(files=2)
+        self.pin()
+        self.kill("mid_group:3")
+        path = next((self.job / "objects").glob("*.parquet"))
+        path.chmod(0o600)
+        with path.open("r+b") as stream:
+            stream.write(b"XXXX")
+        self.assertIn("object checksum mismatch", self.resume(ok=False))
+
+    def test_completed_result_corruption_is_repaired(self):
+        self.fixture(files=1)
+        self.pin()
+        self.managed()
+        output = self.job / "result.tsv"
+        expected = output.read_bytes()
+        for bad in (b"", b"X" + expected[1:]):
+            output.write_bytes(bad)
+            self.managed()
+            self.assertEqual(output.read_bytes(), expected)
+
+    def test_pause_queued_during_exclusive_write_without_a_second_payload(self):
+        self.fixture(files=2)
+        self.pin(every=2)
+        # A status-only update on the row containing the aggregate rewrites its
+        # overflow pages on SQLite. A late acknowledgement must only touch metadata.
+        with closing(cp.connect(self.job)) as db, db:
+            db.execute(
+                """CREATE TRIGGER reject_payload_rewrite BEFORE UPDATE ON progress
+                          WHEN NEW.generation = OLD.generation
+                          BEGIN SELECT RAISE(ABORT,'second aggregate write'); END"""
+            )
+        with self.stopped("write:4") as proc:
+            with self.assertRaisesRegex(TimeoutError, "remains queued"):
+                cp.request(self.job, True, 0.12)
+            with closing(sqlite3.connect(self.job / "control.sqlite")) as q:
+                self.assertEqual(q.execute("SELECT count(*) FROM pending WHERE pause=1").fetchone()[0], 1)
+            proc.send_signal(signal.SIGCONT)
+            self.assertEqual(proc.wait(15), 0)
+        self.assertEqual(
+            (self.status()["next_row_group"], self.status()["generation"], self.status()["status"]),
+            (4, 2, "paused"),
+        )
+        self.resume()
+
+    def test_repeated_loss_advances_then_requests_stable_capacity(self):
+        self.fixture(files=2)
+        self.pin(every=4)
+        for expected in (4, 4, 6, 6, 6, 6):
+            self.kill("mid_group:6")
+            self.assertEqual(self.status()["next_row_group"], expected)
+        stuck = subprocess.run([str(WORKER), str(self.job)], capture_output=True, text=True)
+        self.assertEqual(stuck.returncode, 78, stuck.stderr)
+        with unittest.mock.patch.dict(os.environ, {"CHECKPOINT_STABLE_CAPACITY": "1"}):
+            self.resume()
+
     def test_multi_file_nullable_extreme_aggregates(self):
         self.fixture()
         self.pin()
@@ -304,7 +612,7 @@ class DuckLakeRecovery(unittest.TestCase):
         self.assertEqual((self.status()["next_file"], self.status()["next_row_group"]), (0, 4))
         self.assertEqual(numbers(self.resume(), "decoded"), [4, 5, 6])
 
-    def test_completed_data_file_is_never_opened_on_resume(self):
+    def test_removed_original_file_does_not_change_resume_cursor(self):
         self.fixture()
         self.pin(every=1)
         self.kill(f"mid_group:{FILE+2}")
@@ -486,10 +794,7 @@ class DuckLakeRecovery(unittest.TestCase):
         self.fixture()
         self.pin()
         self.kill("mid_group:3")
-        with self.lake() as con:
-            last = Path(
-                con.execute("SELECT max(data_file) FROM ducklake_list_files('lake','facts')").fetchone()[0]
-            )
+        last = max((self.job / "objects").glob("*.parquet"))
         hidden = last.with_suffix(".hidden")
         last.rename(hidden)
         self.resume(ok=False)
@@ -555,7 +860,7 @@ class DuckLakeRecovery(unittest.TestCase):
                 self.kill("mid_group:3")
                 self.resume()
 
-    def test_checkpointed_row_group_payload_is_never_read_on_resume(self):
+    def test_corrupt_original_parquet_page_does_not_change_pinned_input(self):
         self.fixture(files=1)
         self.pin(every=1)
         self.kill("mid_group:4")

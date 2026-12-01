@@ -38,7 +38,7 @@ python3 tools/query_checkpoint/checkpoint.py checkpoint /tmp/example-job --pause
 python3 tools/query_checkpoint/checkpoint.py resume /tmp/example-job
 ```
 
-`checkpoint` returns the generation acknowledging the request. A timed-out request stays queued. `--pause` saves at the next row-group boundary and exits before claiming further input. The default periodic interval is eight row groups. An interval of zero saves on requests, graceful termination and completion. A worker receiving `SIGTERM` requests a pause. A worker receiving `SIGKILL` can only recover work it already made durable. If a request races with completion, the final generation satisfies it. Re-running a completed job returns the saved SQL result and reads only Parquet metadata.
+`checkpoint` returns the generation acknowledging the request. A timed-out request stays queued. `--pause` saves at the next row-group boundary and exits before claiming further input. The default periodic interval is eight row groups. An interval of zero saves on requests, graceful termination and completion. A worker receiving `SIGTERM` requests a pause. A worker receiving `SIGKILL` can only recover work it already made durable. If a request races with completion, the final generation satisfies it. Re-running a completed single-file Parquet job returns the saved SQL result without decoding completed groups.
 
 ## Run on DuckLake
 
@@ -51,16 +51,32 @@ python3 tools/query_checkpoint/checkpoint.py status /mnt/jobs/run-42
 python3 tools/query_checkpoint/checkpoint.py resume /mnt/jobs/run-42
 ```
 
-Omit `--snapshot` to select the latest committed snapshot at submission, or pass a snapshot ID. Submission transactionally copies the DuckDB-backed metadata catalog into the job before publishing it. This one-time copy includes catalog-resident rows. The data and delete files stay in DuckLake storage. Copying metadata fixes the physical layout for the job, including when the warehouse later compacts files or flushes inline rows. The worker checks the catalog copy's SHA-256, table UUID, snapshot and DuckLake extension revision on each attempt. Submission needs read access to the source catalog. After publication the worker opens its private copy, and warehouse writers can update the original catalog. Submission time, disk usage and restart hashing depend on catalog size.
+For an active warehouse, submit through the **process that owns the writable DuckLake attachment**. Call the Python API after committing the input changes. A sibling connection exports committed metadata, including inline rows, while the original connection stays open. The caller receives the pinned snapshot ID after publication.
 
-**Keep the referenced data and delete files available until the job finishes.** A catalog copy cannot prevent another process from vacuuming an object. The replacement needs the same worker, extension, job volume and access to those file paths. A missing file needed for the remainder fails the attempt. Restoring access allows a retry from the last successful checkpoint. These tests exercise a local DuckDB metadata catalog and local data paths. PostgreSQL metadata, S3 permissions, AWS CSI and Karpenter interruption delivery need deployment-specific tests.
+```python
+from checkpoint import prepare_ducklake  # tools/query_checkpoint on sys.path
+
+snapshot = prepare_ducklake(
+    writer_connection, "/checkpoint/batch-42", "facts",
+    sql="SELECT k, count(*), sum(v) FROM lake.main.facts GROUP BY k",
+    cadence=4,
+)
+```
+
+A retry with the same job ID reuses the originally selected snapshot. The submitter records the source catalog path, table UUID, schema, version and cadence before copying the input. Give each new submission a new job ID. A shared lock prevents two submitters or workers from publishing the same job concurrently.
+
+Pass the actual warehouse SQL to this API. It admits the aggregate shown above, checks the table and both column types, and raises on other shapes before publishing a job. A planner can check syntax eligibility separately with `checkpoint.py admit-ducklake facts --sql "$sql"`. Final type checking happens with the live attachment. A model that groups daily revenue by date and channel, for instance, requires an ordinary warehouse executor even when it contains no CTE. The API and CLI are opt-in entry points.
+
+Each job copies the active **local data files and delete files** for its table at that snapshot, including Puffin deletes, and rewrites the private catalog to use them. Source storage must retain the selected immutable objects through successful submission. Afterwards the warehouse may vacuum or replace them. Each native restart checks the private catalog and every private object's SHA-256 before resuming. A corrupted private object fails the attempt. Recover it from a trusted copy that matches its recorded digest.
+
+Allow PVC space for the private catalog and all selected compressed objects, the SQLite state and rollback journal, and a pending result alongside any previously published result. Submission reads and writes the selected input once per private copy. Each native launch adds one complete input read for verification, including completed files. Keep the job at the same absolute mount path on replacements and protect it against concurrent external edits. This implementation supports local DuckDB-backed metadata and POSIX-accessible files. Remote object URIs and PostgreSQL catalogs require a separate integration.
 
 The DuckLake reader applies field-ID mapping, defaults and deletes. The job stores the next file ordinal and next row-group number with the partial aggregates. A replacement skips completed files. Inside a partially read Parquet file it advances over completed groups using the reader's metadata before scheduling data I/O. Each catalog-resident inline table is one checkpoint unit. In the trace, a DuckLake cursor is `(file_ordinal << 32) + row_group`. The `status` command reports the two fields separately.
 
 ## What survives eviction
 
-- The controller hashes the input at ingestion. Each worker checks the job's query, executable fingerprint, input identity, size and modification time. The storage owner must protect the ingested file from modification or replacement. Restoring intentionally avoids a second hash pass over the Parquet data.
-- The worker acquires an exclusive kernel file lock for the job. It reads the checkpoint, checks its SHA-256 digest and bounds, rebuilds the group map and initializes the Parquet scan cursor directly. Independent workers can use different scratch directories and different mount points for the job directory.
+- For single-file Parquet, the controller hashes the input at ingestion. Each worker checks the job's query, executable fingerprint, input identity, size and modification time. The storage owner must protect the ingested file from modification or replacement. Restoring intentionally avoids a second hash pass over the Parquet data.
+- The worker acquires an exclusive kernel file lock for the job. It reads the checkpoint, checks its SHA-256 digest and bounds, rebuilds the group map and initializes the Parquet scan cursor directly. Workers can use different scratch directories. DuckLake jobs require the original job mount path.
 - Each generation writes the cursor, aggregate payload, checksum, completion flag and pending control acknowledgements in one synchronous SQLite transaction. A kill during the write recovers the preceding generation. A kill after commit recovers the newly committed generation even if the original worker never returned a result.
 - The payload uses 33 bytes per distinct key in a fixed little-endian representation. It includes validity bits for both the key and sum. Final publication reuses this representation. Output delivery may be repeated if a client retries after losing its connection.
 - The job directory must survive the pod and provide POSIX file locking, SQLite rollback-journal locking, atomic rename and durable synchronization. Mount it on the replacement only once the original writer has released its lock. An unplanned stop can repeat up to one interval of input, including the partially decoded group. With periodic checkpoints disabled, recovery goes back to the last explicit checkpoint or generation zero.
@@ -74,7 +90,7 @@ The tests use a stock DuckDB Python release as an independent result oracle. Com
 ```sh
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/test_recovery.py
 build/resume/query_checkpoint --install-ducklake
-uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/test_ducklake.py
+uv run --no-project --python 3.12 --with duckdb==2.0.1 python -m unittest discover -s tools/query_checkpoint
 uv run --no-project --python 3.12 --with duckdb==2.0.1 python tools/query_checkpoint/benchmark.py --repeats 3
 ```
 
@@ -158,25 +174,59 @@ For a Karpenter deployment the replacement needs the same worker image and survi
 
 ### Kubernetes Job retries
 
-For an unattended job, set the container arguments to the following command and keep the job directory on the PVC. Resolve the DuckLake snapshot ID when submitting the Job. This lets a new pod retry the same input even if the first pod dies partway through copying the catalog.
+When the writer has prepared the job on its PVC, use the catalog path, snapshot ID and cadence returned or supplied at submission. A replacement only needs the prepared job and the same image. The original warehouse can be offline.
 
 ```sh
-run-ducklake /checkpoint/batch-42 /checkpoint/warehouse.duckdb facts --snapshot 42 --every 4
+run-ducklake /checkpoint/batch-42 /checkpoint/warehouse.duckdb facts --snapshot 42 --every 4 --pause-budget 90
 ```
 
-The image entry point handles these arguments. Every attempt uses the same pod template. The worker saves partial aggregates on SIGTERM. The runner exits with code 75 on a pause and exits successfully after publishing `/checkpoint/batch-42/result.tsv`. Configure the Kubernetes Job with `restartPolicy: Never` and a retry budget that covers planned disruptions. The result includes the SQL types in its first line. A completed retry reuses the single published file. Consumers that send its contents to another service need their own durable acknowledgement or deduplication.
+A submitter using an **offline, closed catalog** can instead run `checkpoint.py identify-ducklake CATALOG TABLE --snapshot N` once and pass its output as `--submission-sha256` in every attempt's `run-ducklake` arguments. The fingerprint covers the catalog file, snapshot, table identity and selected object contents. Keep the export immutable between fingerprinting and first publication. Even an unrelated change to the catalog file can require a new fingerprint. Fingerprinting reads and temporarily stages the selected objects, then the first attempt repeats that work to publish the job. Replacements verify the supplied identity against the job on the PVC.
 
-The runner holds a filesystem lock across initial pinning, execution and publication. The worker inherits that lock and also takes its usual store lock. The runner writes the result to a temporary file, checks the worker exit and durable state, syncs the file, renames it and syncs the directory. The volume must support these POSIX operations. Provision space for the SQLite database, its rollback journal, the result file and the metadata catalog copy. A process killed during initial pinning may leave a hidden staging directory alongside the job.
+Set `restartPolicy: Never` and keep periodic checkpoints enabled. On SIGTERM the managed runner gives the worker up to `--pause-budget` seconds (default 90) to finish a save. After that it requests SIGKILL and returns retry code 75 when the child exits. A signal while preparing a cold job cancels the unpublished attempt. No watchdog can bound kernel I/O stalls, guarantee notice delivery or provide two minutes after Kubernetes signals the pod. Configure the budget below the actual remaining grace period, after any preStop work. The Kubernetes supervisor defaults the pod grace period to 120 seconds and sets the default worker budget to the smaller of 90 seconds and grace minus five seconds, with a floor of zero.
+
+External checkpoint requests go into a separate SQLite database. A request can enter the queue while the aggregate database is locked. A timeout after insertion leaves it queued. If a pause arrives during a periodic save, the worker can acknowledge the generation just committed and exit at that cursor. The scan thread still waits for the save.
+
+After repeated interrupted starts at the same cursor, the worker saves every row group. If three consecutive retries still start at that cursor, it exits with code 78 to request stable capacity. The managed runner also counts ungraceful losses before the scan starts, including losses during private input verification. Run the supervisor with the original Job JSON, a dedicated on-demand node pool and an accessible PVC in a compatible zone. It submits the primary Job, observes it, and can submit one stable Job after interrupted retries. It checks Job identity on supervisor restart. The on-demand pool must satisfy the remaining affinity, taints and resource requests in the template. The client needs permission to create and read Jobs and list Pods in the namespace.
+
+For example, `batch-42.json` can use the prepared job above. Substitute the actual image digest, primary node pool and PVC name. Both pools need access to the image and PVC.
+
+```json
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {"name": "batch-42"},
+  "spec": {"template": {"spec": {
+    "restartPolicy": "Never",
+    "nodeSelector": {"karpenter.sh/nodepool": "warehouse-spot"},
+    "containers": [{
+      "name": "worker",
+      "image": "REGISTRY/duckdb-query-checkpoint@sha256:IMAGE_DIGEST",
+      "args": ["run-ducklake", "/checkpoint/batch-42", "/checkpoint/warehouse.duckdb", "facts",
+               "--snapshot", "42", "--every", "4"],
+      "resources": {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
+      "volumeMounts": [{"name": "jobs", "mountPath": "/checkpoint"}]
+    }],
+    "volumes": [{"name": "jobs", "persistentVolumeClaim": {"claimName": "warehouse-jobs"}}]
+  }}}
+}
+```
+
+```sh
+python3 tools/query_checkpoint/kubernetes_job.py batch-42.json \
+    --context "$STAGING_CONTEXT" --namespace "$JOB_NAMESPACE" --stable-pool "$ON_DEMAND_POOL"
+```
+
+The runner verifies a receipt binding the final state checksum, size and SHA-256 of `result.tsv`. A retry regenerates a missing, truncated or altered result from committed state and publishes it by sync and atomic rename. Reading a valid completed result through the runner costs one result-file hash pass. External consumers still need a delivery acknowledgement or deduplication. Keep the original image for unfinished jobs created by an older native worker. Each job pins the executable hash. Managed preparation uses a job-specific scratch directory on the PVC. After a hard kill the next attempt reclaims its abandoned private copies under the job lock.
 
 ### Interruption tests
 
-Run the controller suite with the built image and a host Python containing stock DuckDB 2.0.1. It creates a disposable kind cluster, runs each original and replacement as attempts of the same Kubernetes Job, and compares all types and rows against a stock DuckDB query. The cases interrupt catalog pinning, a row group, a graceful pause, the final SQLite commit and result publication. A separate case exercises the Kubernetes eviction API. The last case kills the disposable kind worker node and removes its Kubernetes Node object to model the cloud controller. All kind nodes mount the same host directory.
+Run the controller suite with the built image and a host Python containing stock DuckDB 2.0.1. It creates a disposable kind cluster, runs each original and replacement as attempts of the same Kubernetes Job, and compares all types and rows against a stock DuckDB query. The cases interrupt catalog pinning, a row group, a graceful pause, the final SQLite commit and result publication. A separate case exercises the Kubernetes eviction API. A fallback case drives repeated interruptions until a second Job runs on a node labelled for on-demand capacity. The node-loss case kills the disposable kind worker node and removes its Kubernetes Node object to model the cloud controller. All kind nodes mount the same host directory.
 
 ```sh
 python3 tools/query_checkpoint/test_controller.py --image duckdb-query-checkpoint:proof
 ```
 
-All seven cases completed on Linux ARM64 with the same Job template on every attempt. All 102 output groups and their SQL types matched stock DuckDB at snapshot 2, even though a later snapshot already existed. The graceful and eviction cases resumed at group 7. After the kind worker node was killed during group 6, the replacement on the other node resumed at group 4. Its first resumed group was observed 53.45 seconds after Docker recorded the old node's exit. The nodes shared a host directory. [Controller measurements](measurements/kind-controller-linux-arm64.jsonl)
+In the preceding build, all seven cases completed on Linux ARM64 with the same Job template on every attempt. All 102 output groups and their SQL types matched stock DuckDB at snapshot 2, even though a later snapshot already existed. The graceful and eviction cases resumed at group 7. After the kind worker node was killed during group 6, the replacement on the other node resumed at group 4. Its first resumed group was observed 53.45 seconds after Docker recorded the old node's exit. The nodes shared a host directory. [Controller measurements](measurements/kind-controller-linux-arm64.jsonl)
 
 The Linux pressure suite launches three containers together, each limited to one CPU and 1 GiB without swap. By default it verifies 262,144-row groups in the generated DuckLake files. It interrupts workers mid-group and at a checkpoint transaction whose pause decision has already been made. The disk-full cases use privileged local test containers to mount private ext4 loopback images. They reserve space until 64 KiB remains and release the reservation before recovery. After each fault it resumes the job and checks every key, count, sum and result type. Set `--device` to the Docker daemon's device backing its local volumes.
 
@@ -191,7 +241,8 @@ For a staging EKS run, publish the image for the pool architecture, select a ded
 ```sh
 python3 tools/query_checkpoint/test_controller.py --context "$STAGING_CONTEXT" \
     --node-pool "$TEST_NODE_POOL" --storage-class "$WAREHOUSE_STORAGE_CLASS" \
-    --image "$CHECKPOINT_IMAGE_DIGEST" --cases consolidation spot abrupt --timeout 1200
+    --stable-pool "$ON_DEMAND_POOL" --image "$CHECKPOINT_IMAGE_DIGEST" \
+    --cases stable-fallback consolidation spot abrupt --timeout 1200
 ```
 
 For consolidation, allow Karpenter to consolidate the reported node and retain the Karpenter event with its reason. For Spot, use an AWS FIS Spot interruption targeted to the reported instance and retain the interruption notice timestamp and experiment ID. For abrupt loss, remove power to the disposable instance through an approved fault that cuts off the worker before SIGTERM. EC2 supports terminating a test instance with the OS shutdown skipped. The test requires an automatic replacement on a different node, the expected saved cursor, and the original snapshot's exact result. Join the harness's Unix timestamps with the AWS notice, actual node loss and EBS CSI detach/attach events to measure notice-to-durable-save and node-loss-to-first-resumed-group independently. The reported time until verification includes test overhead. [Karpenter disruption](https://karpenter.sh/docs/concepts/disruption/), [AWS FIS Spot interruption procedure](https://docs.aws.amazon.com/fis/latest/userguide/fis-tutorial-spot-interruptions.html) and [EC2 termination methods](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-terminate-methods.html).
@@ -199,7 +250,7 @@ For consolidation, allow Karpenter to consolidate the reported node and retain t
 
 ### Measured interruption envelope
 
-Twenty-three Linux ARM64 worker attempts ran with 1 vCPU, 1 GiB and no swap per worker. The fixture had 3,145,728 or 4,194,304 distinct keys, two rows per key, 262,144 rows per row group and a full periodic checkpoint before the interruption. Time begins when the experiment signals the worker. It excludes notification delivery, Kubernetes scheduling and storage attachment. The device caps apply to each worker and include SQLite journal traffic. [Individual pressure results](measurements/drain-pressure-linux-arm64.jsonl)
+The preceding build recorded 23 Linux ARM64 worker attempts with 1 vCPU, 1 GiB and no swap per worker. The fixture had 3,145,728 or 4,194,304 distinct keys, two rows per key, 262,144 rows per row group and a full periodic checkpoint before the interruption. Time begins when the experiment signals the worker. It excludes notification delivery, Kubernetes scheduling and storage attachment. The device caps apply to each worker and include SQLite journal traffic. [Individual pressure results](measurements/drain-pressure-linux-arm64.jsonl)
 
 | Storage condition | Simultaneous jobs | Attempts | Signal to durable pause | Recovery result |
 |---|---:|---:|---|---|

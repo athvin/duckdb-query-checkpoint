@@ -52,10 +52,10 @@ static string Digest(const string &str) {
 	return Hex(hash);
 }
 
-static string BinaryHash(const string &path) {
+string HashFile(const string &path) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file) {
-		throw std::runtime_error("cannot open worker executable for build fingerprint");
+		throw IOException("cannot open file for checksum: %s", path);
 	}
 	Hash hash;
 	char buffer[65536];
@@ -63,7 +63,32 @@ static string BinaryHash(const string &path) {
 		hash.AddBytes(reinterpret_cast<const_data_ptr_t>(buffer), file.gcount());
 	}
 	if (!file.eof()) {
-		throw std::runtime_error("cannot read worker executable");
+		throw IOException("cannot read file for checksum: %s", path);
+	}
+	return Hex(hash);
+}
+
+string CopyAndHash(const string &source, const string &target, idx_t expected_size) {
+	std::ifstream input(source, std::ios::binary);
+	if (!input) {
+		throw IOException("cannot open DuckLake input %s", source);
+	}
+	std::ofstream out(target, std::ios::binary | std::ios::trunc);
+	if (!out) {
+		throw IOException("cannot create pinned input %s", target);
+	}
+	Hash hash;
+	vector<char> buf(256 * 1024);
+	idx_t size = 0;
+	while (input.read(buf.data(), buf.size()) || input.gcount()) {
+		auto n = input.gcount();
+		hash.AddBytes(reinterpret_cast<const_data_ptr_t>(buf.data()), NumericCast<idx_t>(n));
+		out.write(buf.data(), n);
+		size += NumericCast<idx_t>(n);
+	}
+	out.close();
+	if (!input.eof() || !out || size != expected_size) {
+		throw IOException("incomplete DuckLake input copy: %s", source);
 	}
 	return Hex(hash);
 }
@@ -122,6 +147,17 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 			throw std::runtime_error("cannot open job state");
 		}
 		sqlite3_busy_timeout(db, 10000);
+		Statement has_control(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_ack'");
+		if (has_control.Row()) {
+			if (sqlite3_open_v2((dir + "/control.sqlite").c_str(), &control, SQLITE_OPEN_READONLY, nullptr) !=
+			    SQLITE_OK) {
+				throw std::runtime_error("cannot open checkpoint control queue");
+			}
+			sqlite3_busy_timeout(control, 10000);
+			Statement ack(db, "SELECT coalesce(max(through_id),0) FROM control_ack");
+			ack.Row();
+			acknowledged = ack.Number(0);
+		}
 		Exec(db, "PRAGMA synchronous=FULL");
 		Statement s(db, "SELECT input_hash, bytes, mtime_ns, sql, identity, cadence, build FROM job WHERE id=1");
 		if (!s.Row()) {
@@ -133,7 +169,7 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 		query = s.Text(3);
 		identity = s.Text(4);
 		cadence = s.Number(5);
-		auto build = BinaryHash(binary);
+		auto build = HashFile(binary);
 		if (build != s.Text(6) || input_hash.size() != 64 ||
 		    input_hash.find_first_not_of("0123456789abcdef") != string::npos ||
 		    identity != Digest("qcp/1\n" + build + "\n" + input_hash + "\n" + std::to_string(size) + "\n" +
@@ -154,7 +190,7 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 			lake_uuid = lake.Text(4);
 			lake_revision = lake.Text(5);
 			auto metadata_hash = lake.Text(6);
-			if (BinaryHash(dir + "/snapshot.ducklake") != metadata_hash) {
+			if (HashFile(dir + "/snapshot.ducklake") != metadata_hash) {
 				throw std::runtime_error("DuckLake metadata copy checksum mismatch");
 			}
 			string spec;
@@ -187,6 +223,9 @@ Store::Store(const string &dir, const string &binary) : directory(dir) {
 }
 
 void Store::Close() {
+	if (control) {
+		sqlite3_close(control);
+	}
 	if (db) {
 		sqlite3_close(db);
 	}
@@ -240,7 +279,9 @@ void Store::Restore(Groups &groups, idx_t total) {
 	const auto start = std::chrono::steady_clock::now();
 	string status;
 	{
-		Statement s(db, "SELECT generation, cursor, status, payload, checksum FROM progress WHERE id=1");
+		Statement s(db, control
+		                    ? "SELECT generation, cursor, status, payload, checksum FROM checkpoint_progress WHERE id=1"
+		                    : "SELECT generation, cursor, status, payload, checksum FROM progress WHERE id=1");
 		if (!s.Row()) {
 			throw std::runtime_error("missing checkpoint");
 		}
@@ -268,15 +309,60 @@ void Store::Restore(Groups &groups, idx_t total) {
 			}
 		}
 	}
+	if (control && !complete && cadence) {
+		Statement attempt(db, "UPDATE attempts SET repeats=CASE WHEN cursor=? AND ? THEN repeats+1 ELSE 0 END, "
+		                      "cursor=? WHERE id=1 RETURNING repeats");
+		attempt.Check(sqlite3_bind_int64(attempt.stmt, 1, next));
+		attempt.Check(sqlite3_bind_int(attempt.stmt, 2, status == "running"));
+		attempt.Check(sqlite3_bind_int64(attempt.stmt, 3, next));
+		if (!attempt.Row()) {
+			throw IOException("missing checkpoint attempt record");
+		}
+		auto repeats = attempt.Number(0);
+		attempt.Row();
+		if (repeats) {
+			cadence = 1;
+		}
+		auto stable = std::getenv("CHECKPOINT_STABLE_CAPACITY");
+		if (repeats >= 3 && (!stable || string(stable) != "1")) {
+			stalled = true;
+			throw IOException("no durable cursor advance across attempts; resume this job on stable capacity");
+		}
+	}
 	if (status == "paused") {
-		Exec(db, "UPDATE progress SET status='running' WHERE id=1");
+		Exec(db,
+		     control ? "UPDATE attempts SET paused=0 WHERE id=1" : "UPDATE progress SET status='running' WHERE id=1");
 	}
 	Trace("restored", next);
 	Trace("restore_us",
 	      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
+idx_t Store::SampleControl(bool &pause) {
+	if (!control) {
+		return acknowledged;
+	}
+	Statement pending(control, "SELECT coalesce(max(id),0), coalesce(max(pause),0) FROM pending WHERE id>?");
+	pending.Check(sqlite3_bind_int64(pending.stmt, 1, acknowledged));
+	pending.Row();
+	pause = pause || pending.Number(1) != 0;
+	return MaxValue(acknowledged, pending.Number(0));
+}
+
+void Store::Acknowledge(idx_t through, idx_t gen) {
+	if (through > acknowledged) {
+		Statement ack(db, "INSERT INTO control_ack VALUES(?,?)");
+		ack.Check(sqlite3_bind_int64(ack.stmt, 1, through));
+		ack.Check(sqlite3_bind_int64(ack.stmt, 2, gen));
+		ack.Row();
+	}
+}
+
 bool Store::Requested() {
+	bool pause = false;
+	if (SampleControl(pause) > acknowledged) {
+		return true;
+	}
 	Statement s(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL LIMIT 1");
 	return s.Row();
 }
@@ -299,22 +385,28 @@ void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
 	try {
 		Statement request(db, "SELECT 1 FROM requests WHERE acknowledged IS NULL AND pause=1 LIMIT 1");
 		bool pause = request.Row() || terminate_requested;
+		auto through = SampleControl(pause);
 		Statement write(db, "UPDATE progress SET generation=?,cursor=?,status=?,payload=?,checksum=? WHERE id=1");
 		write.Check(sqlite3_bind_int64(write.stmt, 1, gen));
 		write.Check(sqlite3_bind_int64(write.stmt, 2, cursor));
 		write.Check(sqlite3_bind_text(write.stmt, 3,
-		                              final   ? "complete"
-		                              : pause ? "paused"
-		                                      : "running",
+		                              final                 ? "complete"
+		                              : (pause && !control) ? "paused"
+		                                                    : "running",
 		                              -1, SQLITE_STATIC));
 		write.Check(sqlite3_bind_blob64(write.stmt, 4, bytes.empty() ? "" : bytes.data(), bytes.size(), SQLITE_STATIC));
 		write.Check(sqlite3_bind_text(write.stmt, 5, checksum.c_str(), -1, SQLITE_STATIC));
 		write.Row();
+		if (control && pause && !final) {
+			Exec(db, "UPDATE attempts SET paused=1 WHERE id=1");
+		}
 		Exec(
 		    db,
 		    "UPDATE requests SET acknowledged=(SELECT generation FROM progress WHERE id=1) WHERE acknowledged IS NULL");
 		Boundary(final ? "final_write" : "write", cursor, db);
+		Acknowledge(through, gen);
 		Exec(db, "COMMIT");
+		acknowledged = through;
 		generation = gen;
 		next = cursor;
 		complete = final;
@@ -328,6 +420,30 @@ void Store::Publish(const Groups &groups, idx_t cursor, bool final) {
 	Trace("checkpoint_us",
 	      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	Boundary(final ? "final_commit" : "committed", cursor);
+	// A notice during fsync can use the checkpoint just committed. No input has advanced.
+	if (!complete && !paused) {
+		bool pause = terminate_requested;
+		auto through = SampleControl(pause);
+		if (pause || through > acknowledged) {
+			Exec(db, "BEGIN IMMEDIATE");
+			try {
+				if (pause) {
+					Exec(db, control ? "UPDATE attempts SET paused=1 WHERE id=1"
+					                 : "UPDATE progress SET status='paused' WHERE id=1");
+				}
+				Acknowledge(through, gen);
+				Exec(db, "COMMIT");
+				acknowledged = through;
+				paused = pause;
+			} catch (...) {
+				sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+				throw;
+			}
+		}
+	}
+	if (paused) {
+		Trace("pause_durable", cursor);
+	}
 }
 } // namespace query_checkpoint
 } // namespace duckdb

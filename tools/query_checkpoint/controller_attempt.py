@@ -1,9 +1,9 @@
 """Pod entry point for fault injection and timestamped recovery evidence in test_controller."""
 
-import hashlib
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -26,12 +26,46 @@ def release_on_term(mark):
         time.sleep(0.02)
 
 
+def interrupt_until_reroute(cp):
+    # Exercise actual managed attempts quickly inside the first Pod. Kubernetes
+    # handles the terminal exit and schedules the replacement on a second node.
+    for attempt in range(10):
+        with subprocess.Popen(
+            [sys.executable, cp.__file__, *sys.argv[1:]],
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={**os.environ, "DUCKDB_CP_STOP": "mid_group:6"},
+        ) as worker:
+            try:
+                for line in worker.stderr:
+                    if line.startswith("STOP mid_group 6"):
+                        os.killpg(worker.pid, signal.SIGKILL)
+                        break
+                code = worker.wait(timeout=30)
+            finally:
+                if worker.poll() is None:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                    worker.wait()
+        if code == 78:
+            return code
+        if code != -signal.SIGKILL:
+            raise RuntimeError(f"unexpected attempt exit {code}")
+    raise RuntimeError("interrupted job did not request on-demand capacity")
+
+
 def main():
     sys.path.insert(0, "/opt/query_checkpoint")
     import checkpoint as cp
 
     root = Path("/checkpoint")
     case = os.environ["CASE"]
+    if case == "stable-fallback":
+        if os.environ.get("CHECKPOINT_STABLE_CAPACITY") == "1":
+            cp.main()
+        else:
+            sys.exit(interrupt_until_reroute(cp))
+        return
     with (root / (case + "-" + os.environ["HOSTNAME"] + ".trace")).open("xb", buffering=0) as trace:
 
         def mark(label):
@@ -45,15 +79,29 @@ def main():
         if first:
             (root / (case + ".pid")).write_text(str(os.getpid()))
             if case == "pin":
-                digest = hashlib.file_digest
+                # The cold exporter runs in its own process group. Freeze that
+                # process while the real catalog copy is still unpublished.
+                original_popen = subprocess.Popen
+                injected = """import hashlib,os,signal,sys
+sys.path.insert(0,'/opt/query_checkpoint')
+import checkpoint
+from pathlib import Path
+digest=hashlib.file_digest
+def during_pin(file,*args):
+    if Path(file.name).name=='snapshot.ducklake':
+        print('STOP pin',file=sys.stderr,flush=True)
+        os.kill(os.getpid(),signal.SIGSTOP)
+    return digest(file,*args)
+hashlib.file_digest=during_pin
+checkpoint.main()
+"""
 
-                def during_pin(file, *args):
-                    if Path(file.name).name == "snapshot.ducklake":
-                        mark("STOP pin")
-                        os.kill(os.getpid(), signal.SIGSTOP)
-                    return digest(file, *args)
+                def pin_process(argv, **kwargs):
+                    if "prepare-ducklake" in argv:
+                        argv = [sys.executable, "-c", injected, *argv[2:]]
+                    return original_popen(argv, **kwargs)
 
-                hashlib.file_digest = during_pin
+                subprocess.Popen = pin_process
             elif case == "published":
                 sync_dir = cp.sync_dir
 

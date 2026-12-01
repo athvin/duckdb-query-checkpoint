@@ -12,6 +12,7 @@ import uuid
 import duckdb
 
 from kind_smoke import command
+from kubernetes_job import supervise
 
 MOUNT = "/checkpoint"
 DRIVER = Path(__file__).with_name("controller_attempt.py").read_text()
@@ -93,7 +94,7 @@ def suite(args, kube, directory, kind_cluster=None):
         )
         template = {
             "restartPolicy": "Never",
-            "terminationGracePeriodSeconds": 60,
+            "terminationGracePeriodSeconds": args.grace_seconds,
             "volumes": [{"name": "state", "persistentVolumeClaim": {"claimName": "checkpoint"}}],
         }
         container = {
@@ -140,9 +141,10 @@ def suite(args, kube, directory, kind_cluster=None):
         baseline = ["/checkpoint/baseline", MOUNT + "/warehouse.duckdb", "facts", "--snapshot", str(snapshot)]
         probe = (
             "import json,sys;sys.path.insert(0,'/opt/query_checkpoint');import checkpoint as cp;"
-            "from pathlib import Path;from subprocess import run;"
-            "run([sys.executable,cp.__file__,'run-ducklake',*sys.argv[1:]],check=True);"
-            "print(json.dumps(cp.status(cp.connect(Path(sys.argv[1])))))"
+            "from pathlib import Path;from subprocess import run,check_output;"
+            "token=check_output([sys.executable,cp.__file__,'identify-ducklake',*sys.argv[2:]],text=True).strip();"
+            "run([sys.executable,cp.__file__,'run-ducklake',*sys.argv[1:],'--submission-sha256',token],check=True);"
+            "print(json.dumps(dict(cp.status(cp.connect(Path(sys.argv[1]))),token=token)))"
         )
         create(
             dict(
@@ -184,6 +186,8 @@ def suite(args, kube, directory, kind_cluster=None):
                             str(snapshot),
                             "--every",
                             "4",
+                            "--submission-sha256",
+                            complete["token"],
                         ],
                         "env": [
                             {"name": "CASE", "value": case},
@@ -194,6 +198,77 @@ def suite(args, kube, directory, kind_cluster=None):
                     }
                 ],
             }
+            if case == "stable-fallback":
+                primary_pool = "qcp-test-spot" if kind_cluster else args.node_pool
+                stable_pool = "qcp-test-stable" if kind_cluster else args.stable_pool
+                if kind_cluster:
+                    for suffix, pool, capacity in (
+                        ("-worker", primary_pool, "spot"),
+                        ("-worker2", stable_pool, "on-demand"),
+                    ):
+                        k(
+                            "label",
+                            "node",
+                            kind_cluster + suffix,
+                            "karpenter.sh/nodepool=" + pool,
+                            "karpenter.sh/capacity-type=" + capacity,
+                        )
+                spec["nodeSelector"] = {
+                    "karpenter.sh/nodepool": primary_pool,
+                    "karpenter.sh/capacity-type": "spot",
+                }
+                manifest = dict(
+                    apiVersion="batch/v1",
+                    kind="Job",
+                    metadata={"name": case},
+                    spec={"template": {"spec": spec}},
+                )
+
+                def invoke(command, body):
+                    return subprocess.run(
+                        ["kubectl", *kube, "-n", ns, *command],
+                        input=json.dumps(body) if body else None,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+
+                for _ in range(2):
+                    assert supervise(manifest, stable_pool, invoke, args.timeout) == case + "-stable"
+                (original,) = pods(case)
+                (replacement,) = pods(case + "-stable")
+                primary = original["spec"]["nodeName"]
+                stable = replacement["spec"]["nodeName"]
+                assert primary != stable
+                labels = json.loads(k("get", "node", stable, "-o", "json"))["metadata"]["labels"]
+                assert (labels["karpenter.sh/nodepool"], labels["karpenter.sh/capacity-type"]) == (
+                    stable_pool,
+                    "on-demand",
+                )
+                assert original["status"]["containerStatuses"][0]["state"]["terminated"]["exitCode"] == 78
+                if kind_cluster:
+                    actual = (fixture / case / "result.tsv").read_text().splitlines()
+                else:
+                    access()
+                    actual = k(
+                        "exec", "volume-access", "--", "cat", MOUNT + "/" + case + "/result.tsv"
+                    ).splitlines()
+                    k("delete", "pod", "volume-access", "--wait=true", "--timeout=120s")
+                assert actual[0] == header and sorted(actual[1:]) == rows
+                print(
+                    json.dumps(
+                        dict(
+                            case=case,
+                            original_node=primary,
+                            replacement_node=stable,
+                            result_groups=len(rows),
+                            primary_exit=78,
+                            snapshot=snapshot,
+                        )
+                    ),
+                    flush=True,
+                )
+                continue
             create(
                 dict(
                     apiVersion="batch/v1",
@@ -393,9 +468,11 @@ def suite(args, kube, directory, kind_cluster=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--image", required=True)
+    p.add_argument("--grace-seconds", type=int, default=120)
     p.add_argument("--node-image")
     p.add_argument("--context", help="existing staging cluster; uses a unique test namespace")
     p.add_argument("--node-pool", help="dedicated disposable staging Karpenter pool")
+    p.add_argument("--stable-pool", help="dedicated on-demand Karpenter pool for the staging fallback test")
     p.add_argument("--storage-class")
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument(
@@ -408,14 +485,21 @@ if __name__ == "__main__":
             "evict",
             "final",
             "published",
+            "stable-fallback",
             "kind-node-loss",
             "spot",
             "consolidation",
             "abrupt",
         ],
-        default=["pin", "mid", "term", "evict", "final", "published", "kind-node-loss"],
+        default=["pin", "mid", "term", "evict", "final", "published", "stable-fallback", "kind-node-loss"],
     )
     args = p.parse_args()
+    if (
+        args.context
+        and "stable-fallback" in args.cases
+        and (not args.stable_pool or args.stable_pool == args.node_pool)
+    ):
+        p.error("staging fallback requires a distinct on-demand --stable-pool")
     if "kind-node-loss" in args.cases and args.context:
         p.error("kind-node-loss requires the disposable local cluster")
     live = {"spot", "consolidation", "abrupt"}.intersection(args.cases)
@@ -444,7 +528,7 @@ if __name__ == "__main__":
                             }
                             for role in (
                                 ["control-plane", "worker", "worker"]
-                                if "kind-node-loss" in args.cases
+                                if {"kind-node-loss", "stable-fallback"}.intersection(args.cases)
                                 else ["control-plane", "worker"]
                             )
                         ],

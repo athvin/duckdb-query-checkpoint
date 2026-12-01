@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import random
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -146,8 +147,8 @@ class Recovery(unittest.TestCase):
 
         self.addCleanup(reap)
         deadline = time.monotonic() + 10
-        with contextlib.closing(cp.connect(self.job)) as db:
-            while not db.execute("SELECT count(*) FROM requests WHERE acknowledged IS NULL").fetchone()[0]:
+        with contextlib.closing(sqlite3.connect(self.job / "control.sqlite")) as db:
+            while not db.execute("SELECT count(*) FROM pending").fetchone()[0]:
                 self.assertIsNone(proc.poll())
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.005)

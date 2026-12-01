@@ -21,6 +21,8 @@ using Groups = std::map<std::pair<bool, int64_t>, Aggregate>;
 
 extern volatile std::sig_atomic_t terminate_requested;
 void Boundary(const char *name, idx_t group, sqlite3 *uncommitted = nullptr);
+string HashFile(const string &path);
+string CopyAndHash(const string &source, const string &target, idx_t expected_size);
 void Trace(const char *name, idx_t number);
 
 // One instance per worker attempt. The kernel releases its lock on process death.
@@ -39,9 +41,13 @@ public:
 	string lake_catalog, lake_schema, lake_table, lake_uuid, lake_revision;
 	idx_t lake_version = 0;
 	idx_t next = 0, generation = 0, cadence = 0;
-	bool complete = false, paused = false;
+	bool complete = false, paused = false, stalled = false;
 
 private:
+	idx_t SampleControl(bool &pause);
+	void Acknowledge(idx_t through, idx_t gen);
+	sqlite3 *control = nullptr;
+	idx_t acknowledged = 0;
 	sqlite3 *db = nullptr;
 	int lock_fd = -1;
 	void Close();

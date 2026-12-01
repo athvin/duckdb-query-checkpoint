@@ -47,7 +47,7 @@ def pause(worker, job, keys):
                     sizes.append(int(fields[1]))
                 elif fields[0] == "peak_rss_bytes":
                     peak_rss = int(fields[1])
-                elif fields[0] not in {"decoded", "checkpoint", "restore_us", "restored", "query_us"}:
+                elif fields[0] not in {"decoded", "checkpoint", "pause_durable", "restore_us", "restored", "query_us"}:
                     raise RuntimeError(line.strip())
             rc = proc.wait()
             exited = time.monotonic()
