@@ -103,15 +103,11 @@ def make_fixture(source, keys, lake=False, row_group_size=ROW_GROUP_SIZE):
             catalog = str(source).replace("'", "''")
             con.execute(f"ATTACH 'ducklake:{catalog}' AS lake (DATA_INLINING_ROW_LIMIT 0)")
             con.execute("CREATE TABLE lake.facts(k BIGINT, v BIGINT)")
-            con.execute(
-                f"CALL lake.set_option('parquet_row_group_size','{row_group_size}',table_name=>'facts')"
-            )
+            con.execute(f"CALL lake.set_option('parquet_row_group_size','{row_group_size}',table_name=>'facts')")
             con.execute("CALL lake.set_option('target_file_size','2GB',table_name=>'facts')")
             con.execute("INSERT INTO lake.facts " + data)
         else:
-            con.execute(
-                f"COPY ({data}) TO ? (FORMAT parquet, ROW_GROUP_SIZE {row_group_size})", [str(source)]
-            )
+            con.execute(f"COPY ({data}) TO ? (FORMAT parquet, ROW_GROUP_SIZE {row_group_size})", [str(source)])
 
 
 def main():

@@ -15,9 +15,7 @@ def release_on_term(mark):
         for child in Path("/proc").glob("[0-9]*/status"):
             try:
                 fields = dict(line.split(":", 1) for line in child.read_text().splitlines() if ":" in line)
-                if int(fields["PPid"]) == os.getpid() and int(fields["ShdPnd"], 16) & (
-                    1 << (signal.SIGTERM - 1)
-                ):
+                if int(fields["PPid"]) == os.getpid() and int(fields["ShdPnd"], 16) & (1 << (signal.SIGTERM - 1)):
                     mark("worker_term_pending")
                     os.kill(int(fields["Pid"]), signal.SIGCONT)
                     return

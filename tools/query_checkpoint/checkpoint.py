@@ -19,8 +19,7 @@ import time
 from contextlib import closing, contextmanager
 
 WORKER = Path(
-    os.environ.get("CHECKPOINT_WORKER")
-    or Path(__file__).resolve().parents[2] / "build/resume/query_checkpoint"
+    os.environ.get("CHECKPOINT_WORKER") or Path(__file__).resolve().parents[2] / "build/resume/query_checkpoint"
 )
 QUERY = "SELECT k, count(*), sum(v) FROM read_parquet(?) GROUP BY k"
 DEFAULT_CADENCE = 0
@@ -95,9 +94,7 @@ def preparation_workspace(job):
         shutil.rmtree(work)
 
 
-def create(
-    job, source, worker, cadence=DEFAULT_CADENCE, query=QUERY, *, lake=None, submission=None, scratch=None
-):
+def create(job, source, worker, cadence=DEFAULT_CADENCE, query=QUERY, *, lake=None, submission=None, scratch=None):
     if cadence < 0:
         raise ValueError("cadence must be zero or greater")
     with worker.open("rb") as binary:
@@ -337,9 +334,7 @@ def prepare_ducklake(
                         cadence=cadence,
                     )
                     if intent and binding != intent:
-                        raise ValueError(
-                            "warehouse job ID already belongs to a different DuckLake submission"
-                        )
+                        raise ValueError("warehouse job ID already belongs to a different DuckLake submission")
                     if not intent:
                         if job.exists():
                             raise FileExistsError(f"job already exists: {job}")
@@ -400,9 +395,7 @@ def status(db):
             "ON c.id=p.id AND c.checksum=p.checksum WHERE p.id=1"
         ).fetchone()
     else:
-        row = db.execute(
-            f"SELECT generation,cursor,status,length(payload),NULL FROM {relation} WHERE id=1"
-        ).fetchone()
+        row = db.execute(f"SELECT generation,cursor,status,length(payload),NULL FROM {relation} WHERE id=1").fetchone()
     result = dict(zip(("generation", "next_row_group", "status", "state_bytes"), row[:4], strict=True))
     if row[4] is not None:
         result["completed_cursor"] = row[4]
@@ -427,14 +420,10 @@ def request(job, pause, timeout):
                     uri = (job / "control.sqlite").resolve().as_uri() + "?mode=rw"
                     with closing(sqlite3.connect(uri, uri=True, timeout=0)) as queue, queue:
                         try:
-                            inserted = queue.execute(
-                                "INSERT INTO pending(pause) VALUES(?)", (int(pause),)
-                            ).lastrowid
+                            inserted = queue.execute("INSERT INTO pending(pause) VALUES(?)", (int(pause),)).lastrowid
                         except sqlite3.IntegrityError as error:
                             if not pause and error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK:
-                                raise ValueError(
-                                    "this job checkpoints on shutdown; use checkpoint --pause"
-                                ) from error
+                                raise ValueError("this job checkpoints on shutdown; use checkpoint --pause") from error
                             raise
                     token = inserted
                 if token is None:
@@ -445,9 +434,7 @@ def request(job, pause, timeout):
                         current = status(db)
                         if current["status"] in ("paused", "complete"):
                             return current
-                        inserted = db.execute(
-                            "INSERT INTO requests(pause) VALUES(?)", (int(pause),)
-                        ).lastrowid
+                        inserted = db.execute("INSERT INTO requests(pause) VALUES(?)", (int(pause),)).lastrowid
                     token = inserted
                 if separate:
                     row = db.execute(
@@ -526,9 +513,7 @@ def run_lake(job, args, worker):
                 pass  # The previous preparer died after publishing the job directory.
         if not job.exists():
             if (job.parent / f".{job.name}.submission.json").exists():
-                raise ValueError(
-                    "warehouse preparation is incomplete; retry prepare_ducklake before starting this Job"
-                )
+                raise ValueError("warehouse preparation is incomplete; retry prepare_ducklake before starting this Job")
             if not args.submission_sha256:
                 raise ValueError(
                     "unprepared job: submit through prepare_ducklake or supply --submission-sha256 from identify-ducklake"

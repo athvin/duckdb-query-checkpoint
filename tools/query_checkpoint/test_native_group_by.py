@@ -50,9 +50,7 @@ class NativeGroupBy(unittest.TestCase):
 
     def test_parquet_native_aggregate_selection(self):
         for key, expected in [("i%32", "PERFECT_HASH_GROUP_BY"), ("i*1000000", "HASH_GROUP_BY")]:
-            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp, closing(
-                duckdb.connect()
-            ) as con:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp, closing(duckdb.connect()) as con:
                 root = Path(tmp)
                 source = root / "input.parquet"
                 con.execute(

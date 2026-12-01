@@ -22,9 +22,7 @@ G = 4096
 
 def parse(output):
     header, *lines = output.splitlines()
-    return header.split("\t"), [
-        tuple(None if x == "NULL" else int(x) for x in line.split("\t")) for line in lines
-    ]
+    return header.split("\t"), [tuple(None if x == "NULL" else int(x) for x in line.split("\t")) for line in lines]
 
 
 def metrics(trace, name):
@@ -327,9 +325,7 @@ class Recovery(unittest.TestCase):
         proc.send_signal(signal.SIGCONT)
         self.assertEqual(proc.wait(15), 75, trace.read_text())
         saved = self.status()
-        self.assertEqual(
-            (saved["status"], saved["generation"], saved["next_row_group"]), ("paused", 1, self.total)
-        )
+        self.assertEqual((saved["status"], saved["generation"], saved["next_row_group"]), ("paused", 1, self.total))
         resumed = self.run_attempt()
         self.assertEqual(metrics(resumed, "decoded"), [])
         self.assertEqual(metrics(resumed, "checkpoint"), [])

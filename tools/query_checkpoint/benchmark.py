@@ -85,9 +85,7 @@ def benchmark(worker, rows, group_size, cadences, repeats):
                         TO ? (FORMAT parquet, ROW_GROUP_SIZE {group_size})""",
             [str(source)],
         )
-        groups = con.execute("SELECT num_row_groups FROM parquet_file_metadata(?)", [str(source)]).fetchone()[
-            0
-        ]
+        groups = con.execute("SELECT num_row_groups FROM parquet_file_metadata(?)", [str(source)]).fetchone()[0]
         result = con.execute(cp.QUERY, [str(source)])
         typed = ["\t".join(str(col[1]) for col in result.description)]
         typed.extend("\t".join("NULL" if x is None else str(x) for x in row) for row in result.fetchall())
@@ -105,7 +103,7 @@ def benchmark(worker, rows, group_size, cadences, repeats):
         )
         for rep in range(repeats):
             for mode in ["native", *cadences]:
-                for percent in ([0] if mode == "native" else [0, 25, 50, 75]):
+                for percent in [0] if mode == "native" else [0, 25, 50, 75]:
                     job = root / f"job-{rep}-{mode}-{percent}"
                     cp.create(job, source, worker, 0 if mode == "native" else mode)
                     report = {"repeat": rep, "cadence": mode, "kill_percent": percent}

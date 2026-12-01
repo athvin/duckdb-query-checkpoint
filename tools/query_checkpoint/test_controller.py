@@ -89,9 +89,7 @@ def suite(args, kube, directory, kind_cluster=None):
         )
     k("create", "namespace", ns)
     try:
-        create(
-            dict(apiVersion="v1", kind="PersistentVolumeClaim", metadata={"name": "checkpoint"}, spec=storage)
-        )
+        create(dict(apiVersion="v1", kind="PersistentVolumeClaim", metadata={"name": "checkpoint"}, spec=storage))
         template = {
             "restartPolicy": "Never",
             "terminationGracePeriodSeconds": args.grace_seconds,
@@ -156,9 +154,7 @@ def suite(args, kube, directory, kind_cluster=None):
                     "template": {
                         "spec": {
                             **template,
-                            "containers": [
-                                {**container, "command": ["python3", "-c", probe], "args": baseline}
-                            ],
+                            "containers": [{**container, "command": ["python3", "-c", probe], "args": baseline}],
                         }
                     },
                 },
@@ -251,9 +247,7 @@ def suite(args, kube, directory, kind_cluster=None):
                     actual = (fixture / case / "result.tsv").read_text().splitlines()
                 else:
                     access()
-                    actual = k(
-                        "exec", "volume-access", "--", "cat", MOUNT + "/" + case + "/result.tsv"
-                    ).splitlines()
+                    actual = k("exec", "volume-access", "--", "cat", MOUNT + "/" + case + "/result.tsv").splitlines()
                     k("delete", "pod", "volume-access", "--wait=true", "--timeout=120s")
                 assert actual[0] == header and sorted(actual[1:]) == rows
                 print(
@@ -330,22 +324,17 @@ def suite(args, kube, directory, kind_cluster=None):
                 killed = subprocess.run(["docker", "kill", node], capture_output=True, text=True, timeout=90)
                 # Docker's exit notification can lag SIGKILL while the host is under I/O pressure.
                 until(
-                    lambda: command("docker", "inspect", "--format", "{{.State.Running}}", node).strip()
-                    == "false",
+                    lambda: command("docker", "inspect", "--format", "{{.State.Running}}", node).strip() == "false",
                     180,
                     "kind node still running after SIGKILL: " + killed.stderr,
                 )
-                node_finished_utc = command(
-                    "docker", "inspect", "--format", "{{.State.FinishedAt}}", node
-                ).strip()
+                node_finished_utc = command("docker", "inspect", "--format", "{{.State.FinishedAt}}", node).strip()
                 # kind has no cloud controller to remove the dead VM's Node object.
                 k("delete", "node", node, "--wait=false")
             elif case in ("spot", "consolidation", "abrupt"):
                 provider = k("get", "node", node, "-o", "jsonpath={.spec.providerID}")
                 print(
-                    json.dumps(
-                        dict(awaiting_disruption=case, namespace=ns, pod=name, node=node, provider=provider)
-                    ),
+                    json.dumps(dict(awaiting_disruption=case, namespace=ns, pod=name, node=node, provider=provider)),
                     flush=True,
                 )
             else:
@@ -505,9 +494,7 @@ if __name__ == "__main__":
         p.error("kind-node-loss requires the disposable local cluster")
     live = {"spot", "consolidation", "abrupt"}.intersection(args.cases)
     if (args.context and not (args.node_pool and args.storage_class)) or (live and not args.context):
-        p.error(
-            "staging requires an explicit context, node pool and storage class; live disruptions require staging"
-        )
+        p.error("staging requires an explicit context, node pool and storage class; live disruptions require staging")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         if args.context:

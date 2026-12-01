@@ -68,9 +68,7 @@ class DuckLakeRecovery(unittest.TestCase):
         with self.lake() as con:
             result = con.execute(QUERY.format(f"{qualified} AT (VERSION => {self.snapshot})"))
             self.header = "\t".join(str(c[1]) for c in result.description)
-            self.rows = sorted(
-                "\t".join("NULL" if x is None else str(x) for x in row) for row in result.fetchall()
-            )
+            self.rows = sorted("\t".join("NULL" if x is None else str(x) for x in row) for row in result.fetchall())
 
     def cwd(self):
         self.attempts += 1
@@ -547,9 +545,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         trace = numbers(self.resume(), "decoded")
         self.assertGreaterEqual(len(set(n >> 32 for n in trace)), 3)
         self.assertIn("NULL", "".join(self.rows))
-        self.assertTrue(
-            any(abs(int(s.split("\t")[2])) > (1 << 63) - 1 for s in self.rows if not s.endswith("NULL"))
-        )
+        self.assertTrue(any(abs(int(s.split("\t")[2])) > (1 << 63) - 1 for s in self.rows if not s.endswith("NULL")))
 
     def test_inline_only(self):
         self.fixture(files=1, inline=1000, rows=93)
@@ -573,9 +569,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         with self.lake() as con:
             con.execute(f"DELETE FROM {TABLE} WHERE k BETWEEN -11 AND 11")
             self.assertTrue(
-                con.execute("SELECT count(delete_file) FROM ducklake_list_files('lake','facts')").fetchone()[
-                    0
-                ]
+                con.execute("SELECT count(delete_file) FROM ducklake_list_files('lake','facts')").fetchone()[0]
             )
         self.pin()
         self.kill("mid_group:3")
@@ -619,9 +613,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.pin(every=1)
         self.kill(f"mid_group:{FILE+2}")
         with self.lake() as con:
-            path = Path(
-                con.execute("SELECT min(data_file) FROM ducklake_list_files('lake','facts')").fetchone()[0]
-            )
+            path = Path(con.execute("SELECT min(data_file) FROM ducklake_list_files('lake','facts')").fetchone()[0])
         path.rename(path.with_suffix(".hidden"))
         self.assertEqual(numbers(self.resume(), "decoded")[0], FILE + 2)
 
@@ -630,9 +622,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.pin(every=1)
         for unit in (2, FILE + 1, 2 * FILE + 3):
             self.kill(f"mid_group:{unit}")
-            self.assertEqual(
-                (self.status()["next_file"], self.status()["next_row_group"]), divmod(unit, FILE)
-            )
+            self.assertEqual((self.status()["next_file"], self.status()["next_row_group"]), divmod(unit, FILE))
         self.assertEqual(numbers(self.resume(), "decoded")[0], 2 * FILE + 3)
 
     def test_sigterm_pauses_at_boundary(self):
@@ -650,8 +640,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         with self.lake() as writer:
             sql = QUERY.format(TABLE)
             expected = sorted(
-                "\t".join("NULL" if v is None else str(v) for v in row)
-                for row in writer.execute(sql).fetchall()
+                "\t".join("NULL" if v is None else str(v) for v in row) for row in writer.execute(sql).fetchall()
             )
             self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=sql)
         with self.stopped("mid_group:9") as proc:
@@ -665,9 +654,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.assertEqual((state["status"], state["generation"], state["next_row_group"]), ("paused", 1, 10))
         self.managed(every=None)
         self.assertEqual(sorted((self.job / "result.tsv").read_text().splitlines()[1:]), expected)
-        self.assertEqual(
-            (self.status()["generation"], self.status()["state_bytes"]), (1, state["state_bytes"])
-        )
+        self.assertEqual((self.status()["generation"], self.status()["state_bytes"]), (1, state["state_bytes"]))
 
     def test_uninterrupted_managed_output_needs_no_checkpoint(self):
         self.fixture(files=2)
@@ -675,9 +662,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
             self.snapshot = cp.prepare_ducklake(writer, self.job, "facts", sql=QUERY.format(TABLE))
         self.managed(every=None)
         with closing(cp.connect(self.job)) as db:
-            self.assertEqual(
-                db.execute("SELECT generation,cursor,length(payload) FROM progress").fetchone(), (0, 0, 0)
-            )
+            self.assertEqual(db.execute("SELECT generation,cursor,length(payload) FROM progress").fetchone(), (0, 0, 0))
             self.assertIsNone(db.execute("SELECT layout FROM lake_source").fetchone()[0])
             self.assertEqual(cp.status(db)["status"], "complete")
         result = self.job / "result.tsv"
@@ -723,9 +708,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.kill("mid_group:3")
         with self.lake() as con:
             before = con.execute("SELECT count(*) FROM ducklake_list_files('lake','facts')").fetchone()[0]
-            con.execute(
-                "CALL ducklake_merge_adjacent_files('lake','facts',min_file_size=>1,max_file_size=>536870912)"
-            )
+            con.execute("CALL ducklake_merge_adjacent_files('lake','facts',min_file_size=>1,max_file_size=>536870912)")
             after = con.execute("SELECT count(*) FROM ducklake_list_files('lake','facts')").fetchone()[0]
             self.assertLess(after, before)
         self.resume()
@@ -774,9 +757,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
             con.execute(f"INSERT INTO {TABLE} VALUES(19,23)")
             con.execute(f"CALL ducklake_expire_snapshots('lake',versions=>[{self.snapshot}])")
             self.assertEqual(
-                con.execute(
-                    "SELECT count(*) FROM lake.snapshots() WHERE snapshot_id=?", [self.snapshot]
-                ).fetchone()[0],
+                con.execute("SELECT count(*) FROM lake.snapshots() WHERE snapshot_id=?", [self.snapshot]).fetchone()[0],
                 0,
             )
         self.resume()
@@ -912,9 +893,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.pin(every=1)
         self.kill("mid_group:4")
         with self.lake() as con:
-            path = Path(
-                con.execute("SELECT data_file FROM ducklake_list_files('lake','facts')").fetchone()[0]
-            )
+            path = Path(con.execute("SELECT data_file FROM ducklake_list_files('lake','facts')").fetchone()[0])
             offset = con.execute(
                 "SELECT coalesce(dictionary_page_offset,data_page_offset) FROM parquet_metadata(?) WHERE row_group_id=0 AND path_in_schema='k'",
                 [str(path)],
@@ -936,9 +915,7 @@ with cp.runner_lock(job), cp.preparation_workspace(job) as work:
         self.kill(f"output_commit:{final}")
         saved = self.status()
         self.assertEqual(saved["status"], "complete")
-        self.assertEqual(
-            numbers(self.resume(), "restored"), [saved["next_file"] * FILE + saved["next_row_group"]]
-        )
+        self.assertEqual(numbers(self.resume(), "restored"), [saved["next_file"] * FILE + saved["next_row_group"]])
 
     def test_two_jobs_interrupted_at_different_snapshots(self):
         self.fixture(files=2)
